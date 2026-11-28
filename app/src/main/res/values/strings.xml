@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">MP3 Cutter, Merger &amp; Converter</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_cutter">Cutter</string>
+    <string name="nav_merger">Merger</string>
+    <string name="nav_splitter">Splitter</string>
+    <string name="nav_converter">Convert</string>
+    <string name="nav_library">Exports</string>
+    <string name="action_pick_audio">Select Audio File</string>
+    <string name="action_add_tracks">Add Audio Tracks</string>
+    <string name="action_export">Export Audio</string>
+    <string name="action_share">Share</string>
+    <string name="action_save_as">Save Copy</string>
+    <string name="action_delete">Delete</string>
+</resources>

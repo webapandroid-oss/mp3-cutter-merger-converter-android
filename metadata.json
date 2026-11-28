@@ -1,0 +1,6 @@
+{
+  "name": "MP3 Cutter, Merger & Converter",
+  "description": "Precision Android audio studio to cut, merge, split, and convert MP3, M4A, WAV, OGG, and FLAC audio files with live waveform editing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
