@@ -36,7 +36,7 @@ void setCoreError(const std::string& msg) {
     LOGE("%s", msg.c_str());
 }
 
-void reportProgress(JNIEnv* env, jobject listener, float progress, const char* stage) {
+[[maybe_unused]] void reportProgress(JNIEnv* env, jobject listener, float progress, const char* stage) {
     if (!listener) return;
     jclass cls = env->GetObjectClass(listener);
     if (!cls) return;
@@ -50,7 +50,7 @@ void reportProgress(JNIEnv* env, jobject listener, float progress, const char* s
     env->DeleteLocalRef(cls);
 }
 
-std::string jstringToStdString(JNIEnv* env, jstring str) {
+[[maybe_unused]] std::string jstringToStdString(JNIEnv* env, jstring str) {
     if (!str) return "";
     const char* chars = env->GetStringUTFChars(str, nullptr);
     if (!chars) return "";

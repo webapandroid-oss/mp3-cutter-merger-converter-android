@@ -42,11 +42,11 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Android SDK (Latest)
         uses: android-actions/setup-android@v3
@@ -58,19 +58,20 @@ jobs:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-36*
             ${{ env.ANDROID_HOME }}/build-tools/36*
-          key: android-sdk-${{ runner.os }}-api36-v1
+          key: android-sdk-${{ runner.os }}-api36-v2
 
       - name: Install Latest Android SDK Platform & Build-Tools
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          LATEST_PLAT=$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
-          LATEST_BT=$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
+          set +o pipefail
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          LATEST_PLAT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
+          LATEST_BT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
           PLAT_PKG="${LATEST_PLAT:-platforms;android-${COMPILE_SDK}}"
           BT_PKG="${LATEST_BT:-build-tools;36.0.0}"
-          echo "Installing latest SDK packages: $PLAT_PKG and $BT_PKG"
-          sdkmanager --install "platform-tools" "$PLAT_PKG" "$BT_PKG" || \
-            sdkmanager --install "platform-tools" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
+          echo "Installing SDK packages: platforms;android-36.1, platforms;android-${COMPILE_SDK}, $PLAT_PKG, $BT_PKG"
+          sdkmanager --sdk_root="$ANDROID_HOME" --install "platform-tools" "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" "$PLAT_PKG" "$BT_PKG" || sdkmanager --sdk_root="$ANDROID_HOME" --install "platform-tools" "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
 
       - name: Set up Gradle ${{ env.GRADLE_VERSION }} with caching
         uses: gradle/actions/setup-gradle@v4
@@ -122,7 +123,7 @@ jobs:
                                   } else if (f.extension.equals("aar", ignoreCase = true)) {
                                       ZipFile(f).use { zf ->
                                           zf.entries().asSequence()
-                                              .filter { !it.isDirectory && it.name.endsWith(".jar") }
+                                              .filter { !it.isDirectory && (it.name == "classes.jar" || (it.name.startsWith("libs/") && it.name.endsWith(".jar"))) }
                                               .forEach { entry ->
                                                   idx++
                                                   val safeName = entry.name.replace('/', '_')
@@ -143,6 +144,7 @@ jobs:
           EOF
 
           gradle --no-configuration-cache \
+            -PskipNativeBuild=true \
             --init-script ci-export-deps.init.gradle.kts \
             :app:generateReleaseBuildConfig \
             :app:processReleaseResources \
@@ -224,11 +226,11 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Android SDK (Latest)
         uses: android-actions/setup-android@v3
@@ -240,17 +242,19 @@ jobs:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-36*
             ${{ env.ANDROID_HOME }}/build-tools/36*
-          key: android-sdk-${{ runner.os }}-api36-v1
+          key: android-sdk-${{ runner.os }}-api36-v2
 
       - name: Ensure Latest Build-Tools & Platform SDK
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          LATEST_PLAT=$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
-          LATEST_BT=$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
-          sdkmanager --install "${LATEST_PLAT:-platforms;android-${COMPILE_SDK}}" "${LATEST_BT:-build-tools;36.0.0}" || \
-            sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
+          set +o pipefail
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          LATEST_PLAT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
+          LATEST_BT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
+          sdkmanager --sdk_root="$ANDROID_HOME" --install "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" "${LATEST_PLAT:-platforms;android-${COMPILE_SDK}}" "${LATEST_BT:-build-tools;36.0.0}" || \
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
 
       - name: Download compiled .class files from Job 1
         uses: actions/download-artifact@v4
@@ -277,7 +281,7 @@ jobs:
 
           def is_ignored_class(rel_path: str) -> bool:
               base = os.path.basename(rel_path)
-              return base == "module-info.class" or "/META-INF/versions/" in rel_path
+              return base == "module-info.class" or rel_path.startswith("META-INF/versions/") or "/META-INF/versions/" in rel_path
 
           with zipfile.ZipFile(app_jar_path, "w", compression=zipfile.ZIP_DEFLATED) as app_zf:
               for root, _, files in os.walk(classes_dir):
@@ -393,17 +397,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.ANDROID_HOME }}/ndk
-          key: android-ndk-${{ runner.os }}-r27-v1
+          key: android-ndk-${{ runner.os }}-r27-v2
 
       - name: Install Android NDK
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          set +o pipefail
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
           if [ ! -d "$ANDROID_HOME/ndk" ] || [ -z "$(ls -A "$ANDROID_HOME/ndk" 2>/dev/null || true)" ]; then
-            NDK_PKG=$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
+            NDK_PKG=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'ndk;27\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
             NDK_PKG="${NDK_PKG:-ndk;27.2.12479018}"
             echo "Installing $NDK_PKG..."
-            sdkmanager --install "$NDK_PKG"
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "$NDK_PKG" || \
+              sdkmanager --sdk_root="$ANDROID_HOME" --install "ndk;27.2.12479018"
           fi
           NDK_HOME=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           if [ -z "$NDK_HOME" ]; then
@@ -418,7 +425,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: native-build/prebuilt
-          key: native-ffmpeg612-610-lame3100-${{ runner.os }}-api${{ env.MIN_SDK }}-v1
+          key: native-ffmpeg612-610-lame3100-${{ runner.os }}-api${{ env.MIN_SDK }}-v2
 
       - name: Download & Cross-Compile LAME, FFmpeg 6.1.2 & FFmpeg 6.1.0 for Android ABIs
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -428,15 +435,36 @@ jobs:
 
           cd native-build/src
           echo "Downloading LAME 3.100..."
-          curl -fSL --retry 3 -o lame-3.100.tar.gz https://downloads.sourceforge.net/lame/lame-3.100.tar.gz
+          LAME_OK="false"
+          for url in \
+            "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz" \
+            "https://archive.ubuntu.com/ubuntu/pool/universe/l/lame/lame_3.100.orig.tar.gz" \
+            "https://distfiles.macports.org/lame/lame-3.100.tar.gz" \
+            "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz"; do
+            echo "Trying LAME source: $url"
+            if curl -fSL --retry 3 --connect-timeout 20 -A "Mozilla/5.0" -o lame-3.100.tar.gz "$url" && gzip -t lame-3.100.tar.gz 2>/dev/null; then
+              LAME_OK="true"
+              break
+            fi
+            rm -f lame-3.100.tar.gz
+          done
+          if [ "$LAME_OK" != "true" ]; then
+            echo "::error::Failed to download valid lame-3.100.tar.gz from all mirrors!"
+            exit 1
+          fi
+
           echo "Downloading FFmpeg 6.1.2..."
-          curl -fSL --retry 3 -o ffmpeg-6.1.2.tar.xz https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
+          curl -fSL --retry 3 --connect-timeout 20 -o ffmpeg-6.1.2.tar.xz https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
+          xz -t ffmpeg-6.1.2.tar.xz
+
           echo "Downloading FFmpeg 6.1.0 (6.1)..."
-          curl -fSL --retry 3 -o ffmpeg-6.1.tar.xz https://ffmpeg.org/releases/ffmpeg-6.1.tar.xz
+          curl -fSL --retry 3 --connect-timeout 20 -o ffmpeg-6.1.tar.xz https://ffmpeg.org/releases/ffmpeg-6.1.tar.xz
+          xz -t ffmpeg-6.1.tar.xz
           cd ../..
 
           TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           API="${MIN_SDK}"
+          COMPAT_CFLAGS="-Wno-implicit-function-declaration -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-deprecated-declarations"
 
           build_for_abi() {
             local ABI="$1"
@@ -467,11 +495,13 @@ jobs:
 
             # 1) Build LAME 3.100
             tar -xzf native-build/src/lame-3.100.tar.gz -C "$WORK"
-            cp -f /usr/share/misc/config.guess "$WORK/lame-3.100/config.guess"
-            cp -f /usr/share/misc/config.sub "$WORK/lame-3.100/config.sub"
+            if [ -f /usr/share/misc/config.guess ]; then
+              cp -f /usr/share/misc/config.guess "$WORK/lame-3.100/config.guess"
+              cp -f /usr/share/misc/config.sub "$WORK/lame-3.100/config.sub"
+            fi
             pushd "$WORK/lame-3.100"
             CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
-              CFLAGS="-O3 -fPIC -Wno-implicit-function-declaration" \
+              CFLAGS="-O3 -fPIC ${COMPAT_CFLAGS}" \
               ./configure \
                 --host="$HOST" \
                 --prefix="$LAME_PREFIX" \
@@ -493,41 +523,7 @@ jobs:
               --enable-cross-compile \
               --cc="$CC" \
               --cxx="$CXX" \
-              --ar="$AR" \
-              --ranlib="$RANLIB" \
-              --strip="$STRIP" \
-              --nm="$NM" \
-              --sysroot="$SYSROOT" \
-              --enable-static \
-              --disable-shared \
-              --enable-pic \
-              --enable-gpl \
-              --enable-libmp3lame \
-              --disable-programs \
-              --disable-doc \
-              --disable-avdevice \
-              --disable-postproc \
-              --disable-swscale \
-              --disable-network \
-              --disable-vulkan \
-              --disable-debug \
-              --extra-cflags="-O3 -fPIC -I${LAME_PREFIX}/include" \
-              --extra-ldflags="-L${LAME_PREFIX}/lib" \
-              $FF_EXTRA
-            make -j"$(nproc)"
-            make install
-            popd
-
-            # 3) Build FFmpeg 6.1.0 (Universal Audio-to-MP3 ABR/VBR/CBR Converter)
-            tar -xJf native-build/src/ffmpeg-6.1.tar.xz -C "$WORK"
-            pushd "$WORK/ffmpeg-6.1"
-            ./configure \
-              --prefix="$FF_CONV_PREFIX" \
-              --target-os=android \
-              --arch="$FF_ARCH" \
-              --enable-cross-compile \
-              --cc="$CC" \
-              --cxx="$CXX" \
+              --as="$CC" \
               --ar="$AR" \
               --ranlib="$RANLIB" \
               --strip="$STRIP" \
@@ -546,8 +542,61 @@ jobs:
               --disable-avfilter \
               --disable-network \
               --disable-vulkan \
+              --disable-hwaccels \
+              --disable-bsfs \
+              --disable-indevs \
+              --disable-outdevs \
+              --disable-encoders \
+              --enable-encoder=libmp3lame \
+              --disable-muxers \
+              --enable-muxer=mp3 \
               --disable-debug \
-              --extra-cflags="-O3 -fPIC -I${LAME_PREFIX}/include" \
+              --extra-cflags="-O3 -fPIC -I${LAME_PREFIX}/include ${COMPAT_CFLAGS}" \
+              --extra-ldflags="-L${LAME_PREFIX}/lib" \
+              $FF_EXTRA
+            make -j"$(nproc)"
+            make install
+            popd
+
+            # 3) Build FFmpeg 6.1.0 (Universal Audio-to-MP3 ABR/VBR/CBR Converter)
+            tar -xJf native-build/src/ffmpeg-6.1.tar.xz -C "$WORK"
+            pushd "$WORK/ffmpeg-6.1"
+            ./configure \
+              --prefix="$FF_CONV_PREFIX" \
+              --target-os=android \
+              --arch="$FF_ARCH" \
+              --enable-cross-compile \
+              --cc="$CC" \
+              --cxx="$CXX" \
+              --as="$CC" \
+              --ar="$AR" \
+              --ranlib="$RANLIB" \
+              --strip="$STRIP" \
+              --nm="$NM" \
+              --sysroot="$SYSROOT" \
+              --enable-static \
+              --disable-shared \
+              --enable-pic \
+              --enable-gpl \
+              --enable-libmp3lame \
+              --disable-programs \
+              --disable-doc \
+              --disable-avdevice \
+              --disable-postproc \
+              --disable-swscale \
+              --disable-avfilter \
+              --disable-network \
+              --disable-vulkan \
+              --disable-hwaccels \
+              --disable-bsfs \
+              --disable-indevs \
+              --disable-outdevs \
+              --disable-encoders \
+              --enable-encoder=libmp3lame \
+              --disable-muxers \
+              --enable-muxer=mp3 \
+              --disable-debug \
+              --extra-cflags="-O3 -fPIC -I${LAME_PREFIX}/include ${COMPAT_CFLAGS}" \
               --extra-ldflags="-L${LAME_PREFIX}/lib" \
               $FF_EXTRA
             make -j"$(nproc)"
@@ -558,7 +607,7 @@ jobs:
           }
 
           build_for_abi "arm64-v8a" "aarch64-linux-android" "aarch64-linux-android" "aarch64" "--enable-neon"
-          build_for_abi "armeabi-v7a" "arm-linux-androideabi" "armv7a-linux-androideabi" "arm" "--cpu=armv7-a --enable-neon --disable-armv5te --disable-armv6 --disable-armv6t2"
+          build_for_abi "armeabi-v7a" "arm-linux-androideabi" "armv7a-linux-androideabi" "arm" "--cpu=armv7-a --disable-asm"
           build_for_abi "x86_64" "x86_64-linux-android" "x86_64-linux-android" "x86_64" "--disable-x86asm"
 
       - name: Compile C++ JNI Libraries (libffmpeg.so & libabrconverter.so)
@@ -618,11 +667,11 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Android SDK (Latest)
         uses: android-actions/setup-android@v3
@@ -634,17 +683,19 @@ jobs:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-36*
             ${{ env.ANDROID_HOME }}/build-tools/36*
-          key: android-sdk-${{ runner.os }}-api36-v1
+          key: android-sdk-${{ runner.os }}-api36-v2
 
       - name: Ensure Latest Build-Tools & Platform SDK
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          LATEST_PLAT=$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
-          LATEST_BT=$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
-          sdkmanager --install "${LATEST_PLAT:-platforms;android-${COMPILE_SDK}}" "${LATEST_BT:-build-tools;36.0.0}" || \
-            sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
+          set +o pipefail
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          LATEST_PLAT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1 || true)
+          LATEST_BT=$(sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
+          sdkmanager --sdk_root="$ANDROID_HOME" --install "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" "${LATEST_PLAT:-platforms;android-${COMPILE_SDK}}" "${LATEST_BT:-build-tools;36.0.0}" || \
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "platforms;android-36.1" "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || true
 
       - name: Download DEX files from Job 2
         uses: actions/download-artifact@v4

@@ -30,9 +30,9 @@ extern "C" {
 
 namespace {
 
-constexpr int BITRATE_MODE_ABR = 0;
-constexpr int BITRATE_MODE_VBR = 1;
-constexpr int BITRATE_MODE_CBR = 2;
+[[maybe_unused]] constexpr int BITRATE_MODE_ABR = 0;
+[[maybe_unused]] constexpr int BITRATE_MODE_VBR = 1;
+[[maybe_unused]] constexpr int BITRATE_MODE_CBR = 2;
 
 thread_local std::string g_conv_last_error;
 
@@ -41,7 +41,7 @@ void setConvError(const std::string& msg) {
     LOGE("%s", msg.c_str());
 }
 
-void reportProgress(JNIEnv* env, jobject listener, float progress, const char* stage) {
+[[maybe_unused]] void reportProgress(JNIEnv* env, jobject listener, float progress, const char* stage) {
     if (!listener) return;
     jclass cls = env->GetObjectClass(listener);
     if (!cls) return;
@@ -55,7 +55,7 @@ void reportProgress(JNIEnv* env, jobject listener, float progress, const char* s
     env->DeleteLocalRef(cls);
 }
 
-std::string jstringToStdString(JNIEnv* env, jstring str) {
+[[maybe_unused]] std::string jstringToStdString(JNIEnv* env, jstring str) {
     if (!str) return "";
     const char* chars = env->GetStringUTFChars(str, nullptr);
     if (!chars) return "";

@@ -75,7 +75,11 @@ android {
     (file("$sdkRoot/ndk").listFiles()?.isNotEmpty() == true)
   val hasNdkEnv = !System.getenv("ANDROID_NDK_HOME").isNullOrBlank() ||
     !System.getenv("ANDROID_NDK_ROOT").isNullOrBlank()
-  if (cmakeLists.exists() && (hasNdkDir || hasNdkEnv || project.hasProperty("enableNativeBuild"))) {
+  if (
+    cmakeLists.exists() &&
+      !project.hasProperty("skipNativeBuild") &&
+      (hasNdkDir || hasNdkEnv || project.hasProperty("enableNativeBuild"))
+  ) {
     externalNativeBuild {
       cmake {
         path = cmakeLists
