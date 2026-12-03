@@ -71,7 +71,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: native-build/prebuilt/${{ matrix.abi }}
-          key: native-prebuilt-win-${{ matrix.abi }}-api${{ env.MIN_SDK }}-ff612-610-lame3100-v1
+          key: native-prebuilt-win-${{ matrix.abi }}-api${{ env.MIN_SDK }}-ff612-610-lame3100-v2
 
       - name: Set up JDK 21
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -123,7 +123,16 @@ jobs:
             $sdkManager = Get-ChildItem -Path (Join-Path $sdkRoot "cmdline-tools") -Filter "sdkmanager.bat" -Recurse -ErrorAction SilentlyContinue |
               Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
             if (-not $sdkManager) {
-              throw "sdkmanager.bat not found under $sdkRoot\cmdline-tools"
+              $tmpZip = Join-Path $env:TEMP "cmdline-tools.zip"
+              $tmpUnpack = Join-Path $env:TEMP "cmdline-unpack"
+              Invoke-WebRequest -Uri "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip" -OutFile $tmpZip
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpUnpack
+              Expand-Archive -Path $tmpZip -DestinationPath $tmpUnpack -Force
+              $destLatest = Join-Path $sdkRoot "cmdline-tools\latest"
+              New-Item -ItemType Directory -Force -Path (Split-Path $destLatest) | Out-Null
+              Move-Item -Path (Join-Path $tmpUnpack "cmdline-tools") -Destination $destLatest -Force
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpZip, $tmpUnpack
+              $sdkManager = Join-Path $destLatest "bin\sdkmanager.bat"
             }
             Write-Host "Installing ndk;$($env:NDK_FALLBACK_VER)..."
             $pkgFile = Join-Path $env:TEMP "ndk_pkg.txt"
@@ -176,7 +185,6 @@ jobs:
           export PKG_CONFIG_PATH=""
           export PKG_CONFIG_LIBDIR=""
           NPROC=$(nproc 2>/dev/null || echo 4)
-          export MAKEFLAGS="-j${NPROC}"
 
           ABI="${{ matrix.abi }}"
           HOST="${{ matrix.host }}"
@@ -304,7 +312,7 @@ jobs:
           mkdir -p "$LAME_PREFIX" "$FF_CORE_PREFIX" "$FF_CONV_PREFIX"
 
           LAME_PREFIX_MIXED=$(cygpath -m "$LAME_PREFIX")
-          COMPAT_CFLAGS="-Wno-implicit-function-declaration -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-deprecated-declarations"
+          COMPAT_CFLAGS="-Wno-implicit-function-declaration -Wno-implicit-int -Wno-incompatible-function-pointer-types -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-deprecated-declarations -Wno-deprecated-non-prototype"
 
           # 1) Build LAME 3.100
           tar -xzf native-build/src/lame-3.100.tar.gz -C "$WORK"
@@ -344,8 +352,13 @@ jobs:
           AUDIO_PARSERS="aac,aac_latm,ac3,amr,dca,flac,gsm,mpegaudio,opus,tak,vorbis"
 
           verify_ffmpeg_config() {
-            local cfg_h="$1"
+            local files=("config.h")
+            if [ -f "config_components.h" ]; then
+              files+=("config_components.h")
+            fi
             for sym in \
+              CONFIG_ZLIB \
+              CONFIG_LIBMP3LAME \
               CONFIG_LIBMP3LAME_ENCODER \
               CONFIG_MP3_MUXER \
               CONFIG_MP3_DECODER \
@@ -357,8 +370,8 @@ jobs:
               CONFIG_MOV_DEMUXER \
               CONFIG_MATROSKA_DEMUXER \
               CONFIG_FILE_PROTOCOL; do
-              if ! grep -q "#define ${sym} 1" "$cfg_h"; then
-                echo "::error::FFmpeg config check failed: ${sym} is not enabled in ${cfg_h}"
+              if ! grep -q "#define ${sym} 1" "${files[@]}"; then
+                echo "::error::FFmpeg config check failed: ${sym} is not enabled in ${files[*]}"
                 exit 1
               fi
             done
@@ -410,11 +423,11 @@ jobs:
               --extra-ldflags="-L${LAME_PREFIX_MIXED}/lib" \
               $FF_EXTRA || { tail -n 100 ffbuild/config.log; exit 1; }
 
-            verify_ffmpeg_config "config.h"
+            verify_ffmpeg_config
             # Disable .d dependency file generation so MSYS2 make never hits Windows drive colons
             sed -i 's/^CC_DEPFLAGS=.*/CC_DEPFLAGS=/; s/^CXX_DEPFLAGS=.*/CXX_DEPFLAGS=/; s/^AS_DEPFLAGS=.*/AS_DEPFLAGS=/; s/^DEPFLAGS=.*/DEPFLAGS=/; s/^CCDEP=.*/CCDEP=/; s/^CXXDEP=.*/CXXDEP=/; s/^ASDEP=.*/ASDEP=/' ffbuild/config.mak
 
-            make -j"$NPROC"
+            make -j"$NPROC" || make -j1
             make install
             popd >/dev/null
 
@@ -585,7 +598,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
-          gradle-home-cache-cleanup: true
+          cache-cleanup: on-success
 
       - name: Download prebuilt FFmpeg & LAME (arm64-v8a)
         uses: actions/download-artifact@v8
@@ -685,13 +698,13 @@ jobs:
             $passCandidates = @()
             if (-not [string]::IsNullOrWhiteSpace($env:UPLOAD_KEYSTORE_PASSWORD)) { $passCandidates += $env:UPLOAD_KEYSTORE_PASSWORD }
             if (-not [string]::IsNullOrWhiteSpace($env:SECRET_STORE_PASSWORD)) { $passCandidates += $env:SECRET_STORE_PASSWORD }
-            $passCandidates += @("android", "upload", "password", "123456", "")
+            $passCandidates += @("android", "upload", "password", "123456")
 
             $ksUnlocked = $false
             $prevPref = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            foreach ($tryPass in ($passCandidates | Select-Object -Unique)) {
-              $null = & keytool -list -keystore $realKsPath -storepass $tryPass 2>$null
+            foreach ($tryPass in ($passCandidates | Where-Object { -not [string]::IsNullOrEmpty($_) } | Select-Object -Unique)) {
+              $null = "" | & keytool -list -keystore $realKsPath -storepass $tryPass 2>$null
               if ($LASTEXITCODE -eq 0) {
                 $realKsPass = $tryPass
                 $ksUnlocked = $true
