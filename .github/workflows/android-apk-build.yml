@@ -73,9 +73,18 @@ jobs:
           path: native-build/prebuilt/${{ matrix.abi }}
           key: native-prebuilt-win-${{ matrix.abi }}-api${{ env.MIN_SDK }}-ff612-610-lame3100-v1
 
+      - name: Set up JDK 21
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - name: Set up Android SDK
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
       - name: Ensure Android NDK r27 on Windows
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -117,8 +126,15 @@ jobs:
               throw "sdkmanager.bat not found under $sdkRoot\cmdline-tools"
             }
             Write-Host "Installing ndk;$($env:NDK_FALLBACK_VER)..."
-            1..30 | ForEach-Object { "y" } | & $sdkManager "--sdk_root=$sdkRoot" "--install" "ndk;$($env:NDK_FALLBACK_VER)"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install Android NDK r27" }
+            $pkgFile = Join-Path $env:TEMP "ndk_pkg.txt"
+            "ndk;$($env:NDK_FALLBACK_VER)" | Set-Content -Path $pkgFile -Encoding ascii
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            1..30 | ForEach-Object { "y" } | & $sdkManager "--sdk_root=$sdkRoot" "--package_file=$pkgFile"
+            $exitCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            Remove-Item -Force -ErrorAction SilentlyContinue $pkgFile
+            if ($exitCode -ne 0) { throw "Failed to install Android NDK r27 (exit $exitCode)" }
             $ndkHome = Find-Ndk27 $sdkRoot
           }
 
@@ -169,6 +185,7 @@ jobs:
           FF_EXTRA="${{ matrix.ff_extra }}"
           API="${MIN_SDK:-24}"
 
+          ANDROID_NDK_HOME="${ANDROID_NDK_HOME//$'\r'/}"
           NDK_POSIX=$(cygpath -u "$ANDROID_NDK_HOME")
           NDK_MIXED=$(cygpath -m "$ANDROID_NDK_HOME")
           TOOLCHAIN_POSIX="$NDK_POSIX/toolchains/llvm/prebuilt/windows-x86_64"
@@ -301,11 +318,12 @@ jobs:
           sed -i 's/#include <lame.h>/#include "lame.h"/' "$WORK/lame-3.100/libmp3lame/set_get.h"
 
           pushd "$WORK/lame-3.100" >/dev/null
+          BUILD_TRIPLE=$(sh ./config.guess 2>/dev/null || echo "x86_64-pc-msys")
           CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" NM="$NM" \
             ac_cv_header_xmmintrin_h=no \
             CFLAGS="-O3 -fPIC ${COMPAT_CFLAGS}" \
             ./configure \
-              --build=x86_64-pc-msys \
+              --build="$BUILD_TRIPLE" \
               --host="$HOST" \
               --prefix="$LAME_PREFIX" \
               --enable-static \
@@ -313,8 +331,8 @@ jobs:
               --disable-frontend \
               --disable-decoder \
               --disable-gtktest \
-              --disable-dependency-tracking
-          make -j"$NPROC"
+              --disable-dependency-tracking || { tail -n 80 config.log; exit 1; }
+          make -j"$NPROC" || make -j1
           make install
           popd >/dev/null
 
@@ -390,7 +408,7 @@ jobs:
               --enable-parser="$AUDIO_PARSERS" \
               --extra-cflags="-O3 -fPIC -I${LAME_PREFIX_MIXED}/include ${COMPAT_CFLAGS}" \
               --extra-ldflags="-L${LAME_PREFIX_MIXED}/lib" \
-              $FF_EXTRA
+              $FF_EXTRA || { tail -n 100 ffbuild/config.log; exit 1; }
 
             verify_ffmpeg_config "config.h"
             # Disable .d dependency file generation so MSYS2 make never hits Windows drive colons
@@ -472,8 +490,10 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
-      - name: Configure Android SDK (API 36.1, Build-Tools 36.0.0, CMake 3.22.1 & NDK r27)
+      - name: Configure Android SDK (API 36.1, Build-Tools 36.0.0, CMake 3.22.1 & NDK r28)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -522,37 +542,30 @@ jobs:
             $missing.Add("cmake;$($env:CMAKE_VER)")
           }
 
-          function Find-Ndk27([string]$root) {
-            $ndkBase = Join-Path $root "ndk"
-            if (-not (Test-Path $ndkBase)) { return $null }
-            $candidates = Get-ChildItem -Path $ndkBase -Directory -Filter "27.*" | Sort-Object Name -Descending
-            foreach ($c in $candidates) {
-              if (Test-Path (Join-Path $c.FullName "build\cmake\android.toolchain.cmake")) {
-                return $c.FullName
-              }
-            }
-            return $null
-          }
-
-          $ndkHome = Find-Ndk27 $sdkRoot
-          if (-not $ndkHome) {
-            $missing.Add("ndk;$($env:NDK_FALLBACK_VER)")
-          }
           $agpDefaultNdk = "28.2.13676358"
-          if (-not (Test-Path (Join-Path $sdkRoot "ndk\$agpDefaultNdk\build\cmake\android.toolchain.cmake"))) {
+          $ndkHome = Join-Path $sdkRoot "ndk\$agpDefaultNdk"
+          if (-not (Test-Path (Join-Path $ndkHome "build\cmake\android.toolchain.cmake"))) {
             $missing.Add("ndk;$agpDefaultNdk")
           }
 
           if ($missing.Count -gt 0) {
             Write-Host "Installing missing Android SDK packages: $($missing -join ', ')"
-            1..30 | ForEach-Object { "y" } | & $sdkManager "--sdk_root=$sdkRoot" "--install" @missing
-            if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed to install required packages" }
+            $pkgFile = Join-Path $env:TEMP "sdk_packages.txt"
+            $missing | Set-Content -Path $pkgFile -Encoding ascii
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            1..30 | ForEach-Object { "y" } | & $sdkManager "--sdk_root=$sdkRoot" "--package_file=$pkgFile"
+            $exitCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            Remove-Item -Force -ErrorAction SilentlyContinue $pkgFile
+            if ($exitCode -ne 0) { throw "sdkmanager failed to install required packages (exit $exitCode)" }
           } else {
             Write-Host "All required Android SDK packages are already present."
           }
 
-          $ndkHome = Find-Ndk27 $sdkRoot
-          if (-not $ndkHome) { throw "Android NDK r27 not found after installation" }
+          if (-not (Test-Path (Join-Path $ndkHome "build\cmake\android.toolchain.cmake"))) {
+            throw "Android NDK $agpDefaultNdk not found after installation"
+          }
 
           $androidJar = Join-Path $sdkRoot "platforms\$($env:COMPILE_PLATFORM)\android.jar"
           if (-not (Test-Path $androidJar)) { throw "Missing $androidJar" }
@@ -592,6 +605,21 @@ jobs:
           name: prebuilt-native-x86_64
           path: app/src/main/cpp/prebuilt/x86_64
 
+      - name: Verify downloaded prebuilt native libraries layout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($abi in @("arm64-v8a", "armeabi-v7a", "x86_64")) {
+            $base = "app/src/main/cpp/prebuilt/$abi"
+            foreach ($rel in @("lame/lib/libmp3lame.a", "ffmpeg-6.1.2/lib/libavcodec.a", "ffmpeg-6.1.0/lib/libavcodec.a")) {
+              $full = Join-Path $base $rel
+              if (-not (Test-Path $full)) {
+                throw "Downloaded prebuilt file missing: $full"
+              }
+            }
+          }
+          Write-Host "Verified all 3 ABI prebuilt trees under app/src/main/cpp/prebuilt/"
+
       - name: Prepare Debug & Release Keystores
         shell: pwsh
         env:
@@ -611,10 +639,14 @@ jobs:
             $b64 = (Get-Content "debug.keystore.base64" -Raw).Trim()
             [System.IO.File]::WriteAllBytes((Join-Path (Get-Location) "debug.keystore"), [System.Convert]::FromBase64String($b64))
           } elseif (-not (Test-Path "debug.keystore")) {
-            & keytool -genkeypair -v -keystore "debug.keystore" -storetype PKCS12 `
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & keytool -genkeypair -keystore "debug.keystore" -storetype PKCS12 `
               -storepass "android" -keypass "android" -alias "androiddebugkey" `
-              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to generate debug.keystore" }
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" 2>&1 | Out-Host
+            $ktExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            if ($ktExit -ne 0) { throw "Failed to generate debug.keystore" }
           }
 
           # 2) Locate real upload keystore (secret base64 or repo file)
@@ -710,10 +742,14 @@ jobs:
           if (-not $gradleKsReady) {
             $tempKs = (Join-Path (Get-Location) "ci-out\ci-gradle-upload.p12")
             Remove-Item -Force -ErrorAction SilentlyContinue $tempKs
-            & keytool -genkeypair -v -keystore $tempKs -storetype PKCS12 `
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & keytool -genkeypair -keystore $tempKs -storetype PKCS12 `
               -storepass "android" -keypass "android" -alias "upload" `
-              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android,O=Build,C=US"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to create fallback Gradle upload keystore" }
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android,O=Build,C=US" 2>&1 | Out-Host
+            $ktExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            if ($ktExit -ne 0) { throw "Failed to create fallback Gradle upload keystore" }
             "KEYSTORE_PATH=$tempKs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             "STORE_PASSWORD=android" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             "KEY_PASSWORD=android" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -778,7 +814,7 @@ jobs:
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           foreach ($apkPath in @($outDebug, $outRelease)) {
-            $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $apkPath))
+            $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $apkPath).Path)
             try {
               $entries = [System.Collections.Generic.HashSet[string]]::new([string[]]@($zip.Entries | ForEach-Object { $_.FullName }))
               foreach ($req in @("classes.dex", "resources.arsc", "AndroidManifest.xml")) {
