@@ -148,6 +148,7 @@ jobs:
             patch
             perl
             automake
+            file
             dos2unix
 
       - name: Cross-Compile LAME, FFmpeg 6.1.2 & FFmpeg 6.1.0 (${{ matrix.abi }})
@@ -166,7 +167,7 @@ jobs:
           CLANG_TRIPLE="${{ matrix.clang_triple }}"
           FF_ARCH="${{ matrix.ff_arch }}"
           FF_EXTRA="${{ matrix.ff_extra }}"
-          API="${MIN_SDK}"
+          API="${MIN_SDK:-24}"
 
           NDK_POSIX=$(cygpath -u "$ANDROID_NDK_HOME")
           NDK_MIXED=$(cygpath -m "$ANDROID_NDK_HOME")
@@ -393,7 +394,7 @@ jobs:
 
             verify_ffmpeg_config "config.h"
             # Disable .d dependency file generation so MSYS2 make never hits Windows drive colons
-            sed -i 's/^DEPFLAGS=.*/DEPFLAGS=/; s/^CCDEP=.*/CCDEP=/; s/^CXXDEP=.*/CXXDEP=/; s/^ASDEP=.*/ASDEP=/' ffbuild/config.mak
+            sed -i 's/^CC_DEPFLAGS=.*/CC_DEPFLAGS=/; s/^CXX_DEPFLAGS=.*/CXX_DEPFLAGS=/; s/^AS_DEPFLAGS=.*/AS_DEPFLAGS=/; s/^DEPFLAGS=.*/DEPFLAGS=/; s/^CCDEP=.*/CCDEP=/; s/^CXXDEP=.*/CXXDEP=/; s/^ASDEP=.*/ASDEP=/' ffbuild/config.mak
 
             make -j"$NPROC"
             make install
@@ -536,6 +537,10 @@ jobs:
           $ndkHome = Find-Ndk27 $sdkRoot
           if (-not $ndkHome) {
             $missing.Add("ndk;$($env:NDK_FALLBACK_VER)")
+          }
+          $agpDefaultNdk = "28.2.13676358"
+          if (-not (Test-Path (Join-Path $sdkRoot "ndk\$agpDefaultNdk\build\cmake\android.toolchain.cmake"))) {
+            $missing.Add("ndk;$agpDefaultNdk")
           }
 
           if ($missing.Count -gt 0) {
@@ -904,10 +909,11 @@ jobs:
             & gh release upload $tag $releaseApk $debugApk --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
           } else {
-            & gh release create $tag $releaseApk $debugApk `
-              --title $title `
-              --target $env:GITHUB_SHA `
-              @flags
+            if ($env:GITHUB_REF -like "refs/tags/*") {
+              & gh release create $tag $releaseApk $debugApk --title $title @flags
+            } else {
+              & gh release create $tag $releaseApk $debugApk --title $title --target $env:GITHUB_SHA @flags
+            }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
 
