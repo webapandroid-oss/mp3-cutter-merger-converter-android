@@ -7,6 +7,7 @@ import com.abdullah.mp3.cutter.model.SampleRateOption
 import com.abdullah.mp3.cutter.model.SplitMode
 import com.abdullah.mp3.cutter.model.VbrQualityOption
 import com.abdullah.mp3.cutter.model.computeSplitRanges
+import com.abdullah.mp3.cutter.model.formatMinSecWords
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -88,6 +89,13 @@ class AudioEngineUnitTest {
             listOf(0L to 20_000L, 20_000L to 65_000L, 65_000L to 90_000L),
             computeSplitRanges(90_000L, SplitMode.CUSTOM_MARKERS, equalParts = 3, fixedIntervalSec = 30, customMarkersMs = listOf(20_000L, 65_000L))
         )
+    }
+
+    @Test
+    fun `formatMinSecWords produces clear human-readable durations`() {
+        assertEquals("0 min 0 sec", formatMinSecWords(0L))
+        assertEquals("1 min 25 sec", formatMinSecWords(85_000L))
+        assertEquals("1 hr 2 min 5 sec", formatMinSecWords(3_725_000L))
     }
 
     @Test

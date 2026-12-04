@@ -60,6 +60,41 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         }
     }
 
+    fun playUriFrom(
+        context: Context,
+        sourceId: String,
+        title: String,
+        uri: Uri,
+        positionMs: Long
+    ) {
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
+            val mp = mediaPlayer ?: return
+            if (mp.isPlaying) {
+                pause()
+                return
+            }
+            val dur = mp.duration.toLong().coerceAtLeast(0L)
+            val clamped = if (dur > 0L) safePos.coerceIn(0L, dur) else safePos
+            if (kotlin.math.abs(mp.currentPosition.toLong() - clamped) > 150L) {
+                mp.seekTo(clamped.toInt())
+            }
+            rangeEndMs = Long.MAX_VALUE
+            mp.start()
+            _state.value = _state.value.copy(isPlaying = true, positionMs = clamped)
+            startTicker()
+            return
+        }
+        playUri(
+            context = context,
+            sourceId = sourceId,
+            title = title,
+            uri = uri,
+            startMs = safePos,
+            endMs = Long.MAX_VALUE
+        )
+    }
+
     fun playFile(
         sourceId: String,
         title: String,

@@ -170,6 +170,11 @@ sealed interface ProcessingState {
     data class Error(val message: String) : ProcessingState
 }
 
+data class RecordedSplitSegment(
+    val startMs: Long,
+    val endMs: Long
+)
+
 fun formatDuration(ms: Long, includeMillis: Boolean = false): String {
     val safeMs = ms.coerceAtLeast(0L)
     val totalSeconds = safeMs / 1000L
@@ -182,6 +187,17 @@ fun formatDuration(ms: Long, includeMillis: Boolean = false): String {
         hours > 0 -> "%d:%02d:%02d".format(hours, minutes, seconds)
         includeMillis -> "%02d:%02d.%02d".format(minutes, seconds, millis)
         else -> "%02d:%02d".format(minutes, seconds)
+    }
+}
+
+fun formatMinSecWords(ms: Long): String {
+    val totalSeconds = (ms.coerceAtLeast(0L) + 500L) / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return when {
+        hours > 0 -> "${hours} hr ${minutes} min ${seconds} sec"
+        else -> "${minutes} min ${seconds} sec"
     }
 }
 

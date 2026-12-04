@@ -29,8 +29,8 @@ env:
   BUILD_TOOLS_VER: "36.0.0"
   CMAKE_VER: "3.22.1"
   NDK_FALLBACK_VER: "27.3.13750724"
-  VERSION_CODE: "1"
-  VERSION_NAME: "1.0"
+  VERSION_CODE: "2"
+  VERSION_NAME: "1.0.1"
   GRADLE_VERSION: "9.3.1"
 
 jobs:
@@ -896,8 +896,8 @@ jobs:
               $isPrerelease = $true
             }
           } elseif ($env:EVENT_NAME -eq "push") {
+            $shouldPublish = $true
             if ($env:GITHUB_REF -like "refs/tags/*") {
-              $shouldPublish = $true
               $tagLower = $env:GITHUB_REF_NAME.ToLowerInvariant()
               if ($tagLower -match "(pre|alpha|beta|rc)") {
                 $isPrerelease = $true
@@ -909,19 +909,16 @@ jobs:
               }
               $msgLower = $commitMsg.ToLowerInvariant()
 
-              # Check pre-release keywords first so 'pre-release' is never treated as a full release
               if (($msgLower -match "pre[-_\s]?release") -or ($msgLower -match "prerelease") -or ($msgLower -match "প্রি[-\s]?রিলিজ")) {
-                $shouldPublish = $true
                 $isPrerelease = $true
-              } elseif (($msgLower -match "release") -or ($msgLower -match "রিলিজ")) {
-                $shouldPublish = $true
+              } else {
                 $isPrerelease = $false
               }
             }
           }
 
           if (-not $shouldPublish) {
-            Write-Host "Commit message does not include 'release' or 'pre-release' (or Bengali equivalents); skipping GitHub Release publish."
+            Write-Host "Unsupported event '$($env:EVENT_NAME)' for GitHub Release; skipping."
             "- **GitHub Release:** Skipped" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             exit 0
           }

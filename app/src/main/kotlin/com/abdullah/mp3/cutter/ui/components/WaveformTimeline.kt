@@ -217,6 +217,7 @@ fun WaveformSplitCanvas(
     rangesMs: List<Pair<Long, Long>>,
     interactiveMarkers: Boolean,
     onTapPosition: (Long) -> Unit,
+    playheadMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -226,6 +227,7 @@ fun WaveformSplitCanvas(
 
     var widthPx by remember { mutableFloatStateOf(1f) }
     val safeDuration = durationMs.coerceAtLeast(1L)
+    val playFraction = (playheadMs.toFloat() / safeDuration).coerceIn(0f, 1f)
 
     Box(
         modifier = modifier
@@ -282,6 +284,20 @@ fun WaveformSplitCanvas(
                     center = Offset(x, 10f)
                 )
             }
+
+            // Draw active playhead / slider position
+            val px = (playFraction * size.width).coerceIn(0f, size.width)
+            drawLine(
+                color = secondary,
+                start = Offset(px, 0f),
+                end = Offset(px, size.height),
+                strokeWidth = 4f
+            )
+            drawCircle(
+                color = secondary,
+                radius = 7f,
+                center = Offset(px, size.height - 8f)
+            )
         }
     }
 }
