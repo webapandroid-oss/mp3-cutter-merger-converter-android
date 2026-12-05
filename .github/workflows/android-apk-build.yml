@@ -1,17 +1,24 @@
 name: Android APK Build & Release (Windows)
 
+# Push trigger: runs automatically on push unless commit message includes [skip ci] or [skip workflow].
+# Manual trigger: use workflow_dispatch from GitHub Actions tab and optionally set a release comment.
 on:
   push:
   workflow_dispatch:
     inputs:
       release_type:
-        description: "GitHub Release type (release or pre-release)"
+        description: "Release type (release or pre-release)"
         required: false
         default: "release"
         type: choice
         options:
           - release
           - pre-release
+      release_comment:
+        description: "Custom release note / comment (leave blank for automatic notes)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: android-apk-build-${{ github.ref }}
@@ -39,7 +46,15 @@ jobs:
   # ============================================================================
   build_native_prebuilt:
     name: "Job 1: Native FFmpeg & LAME (${{ matrix.abi }})"
-    if: github.event_name != 'push' || github.event.deleted != true
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       github.event.deleted != true &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       !contains(github.event.head_commit.message, '[no ci]') &&
+       !contains(github.event.head_commit.message, '[skip workflow]') &&
+       !contains(github.event.head_commit.message, '[skip build]'))
     runs-on: windows-latest
     timeout-minutes: 35
     strategy:
@@ -486,7 +501,16 @@ jobs:
   # ============================================================================
   build_and_release_apk:
     name: "Job 2: Gradle Build, Sign & Release APK (Windows)"
-    if: github.event_name != 'push' || github.event.deleted != true
+    if: >-
+      success() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       github.event.deleted != true &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       !contains(github.event.head_commit.message, '[no ci]') &&
+       !contains(github.event.head_commit.message, '[skip workflow]') &&
+       !contains(github.event.head_commit.message, '[skip build]')))
     runs-on: windows-latest
     needs: build_native_prebuilt
     timeout-minutes: 30
@@ -885,6 +909,7 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           DISPATCH_RELEASE_TYPE: ${{ inputs.release_type }}
+          DISPATCH_RELEASE_COMMENT: ${{ inputs.release_comment }}
         run: |
           $ErrorActionPreference = "Stop"
           $shouldPublish = $false
@@ -926,10 +951,7 @@ jobs:
           if ($env:GITHUB_REF -like "refs/tags/*") {
             $tag = $env:GITHUB_REF_NAME
           } else {
-            $tag = "v$($env:VERSION_NAME).$($env:GITHUB_RUN_NUMBER)"
-            if ([int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
-              $tag = "$tag-r$($env:GITHUB_RUN_ATTEMPT)"
-            }
+            $tag = "v$($env:VERSION_NAME)"
           }
 
           $releaseApk = "ci-out\apk\mp3-cutter-$tag-release-signed.apk"
@@ -939,10 +961,17 @@ jobs:
 
           if ($isPrerelease) {
             $title = "MP3 Cutter $tag (Pre-release)"
-            $flags = @("--prerelease", "--generate-notes")
+            $flags = @("--prerelease")
           } else {
             $title = "MP3 Cutter $tag"
-            $flags = @("--latest", "--generate-notes")
+            $flags = @("--latest")
+          }
+
+          $customComment = $env:DISPATCH_RELEASE_COMMENT
+          if (-not [string]::IsNullOrWhiteSpace($customComment)) {
+            $flags += @("--notes", $customComment)
+          } else {
+            $flags += @("--generate-notes")
           }
 
           $prevPref = $ErrorActionPreference
@@ -954,6 +983,10 @@ jobs:
           if ($releaseExists) {
             & gh release upload $tag $releaseApk $debugApk --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            if (-not [string]::IsNullOrWhiteSpace($customComment)) {
+              & gh release edit $tag --title $title --notes $customComment
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            }
           } else {
             if ($env:GITHUB_REF -like "refs/tags/*") {
               & gh release create $tag $releaseApk $debugApk --title $title @flags
