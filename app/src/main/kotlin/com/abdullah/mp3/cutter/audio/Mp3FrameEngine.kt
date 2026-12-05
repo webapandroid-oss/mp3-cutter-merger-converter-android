@@ -239,6 +239,61 @@ object Mp3FrameEngine {
         return exportedMs.toLong()
     }
 
+    fun cutOutMp3Lossless(
+        inputFile: File,
+        outputFile: File,
+        keepRangesMs: List<Pair<Long, Long>>,
+        onProgress: (Float) -> Unit
+    ): Long {
+        if (keepRangesMs.isEmpty()) return 0L
+        val sortedRanges = keepRangesMs.sortedBy { it.first }
+        val maxEndMs = sortedRanges.maxOf { it.second }
+        val data = FileInputStream(inputFile).use { it.readBytes() }
+        val (boundStart, boundEnd) = computeAudioBounds(data)
+        var pos = boundStart
+        var currentMs = 0.0
+        var exportedMs = 0.0
+        var firstAudioFrame = true
+
+        FileOutputStream(outputFile).use { out ->
+            while (pos + 4 <= boundEnd) {
+                val header = parseFrameHeader(data, pos)
+                if (header != null && pos + header.frameSize <= boundEnd) {
+                    val nextPos = pos + header.frameSize
+                    val validChain = nextPos + 4 > boundEnd || parseFrameHeader(data, nextPos) != null
+                    if (validChain) {
+                        if (firstAudioFrame && isXingOrInfoFrame(data, pos, header.frameSize)) {
+                            firstAudioFrame = false
+                            pos = nextPos
+                            continue
+                        }
+                        firstAudioFrame = false
+                        val frameStartMs = currentMs
+                        val frameEndMs = currentMs + header.durationMs
+                        val shouldKeep = sortedRanges.any { (kStart, kEnd) ->
+                            frameEndMs > kStart && frameStartMs < kEnd
+                        }
+                        if (shouldKeep) {
+                            out.write(data, pos, header.frameSize)
+                            exportedMs += header.durationMs
+                        }
+                        currentMs = frameEndMs
+                        pos = nextPos
+                        if (currentMs >= maxEndMs) {
+                            onProgress(1f)
+                            break
+                        }
+                        onProgress(((pos - boundStart).toFloat() / (boundEnd - boundStart).coerceAtLeast(1)).coerceIn(0f, 0.99f))
+                        continue
+                    }
+                }
+                pos++
+            }
+        }
+        onProgress(1f)
+        return exportedMs.toLong()
+    }
+
     fun splitMp3Lossless(
         inputFile: File,
         rangesMs: List<Pair<Long, Long>>,

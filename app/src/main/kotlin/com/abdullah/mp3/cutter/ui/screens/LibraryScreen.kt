@@ -80,13 +80,8 @@ fun LibraryScreen(
         ) {
             item {
                 Text(
-                    text = "Exported Library",
+                    text = "Exports",
                     style = MaterialTheme.typography.headlineSmall
-                )
-                Text(
-                    text = "Saved locally and in Music/MP3 Cutter on Android 10+ devices.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 

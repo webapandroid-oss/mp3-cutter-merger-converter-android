@@ -91,19 +91,14 @@ fun MergerScreen(
                     text = "Audio Merger",
                     style = MaterialTheme.typography.headlineSmall
                 )
-                Text(
-                    text = "Combine multiple MP3, M4A, WAV, or OGG tracks in any order with optional crossfade.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
             if (state.tracks.isEmpty()) {
                 item {
                     EmptyAudioPickerCard(
-                        title = "Add Audio Tracks to Merge",
-                        subtitle = "Select 2 or more tracks from your device",
-                        buttonLabel = "Select Audio Files",
+                        title = "Add Audio Tracks",
+                        subtitle = "Select 2 or more audio files",
+                        buttonLabel = "Choose Files",
                         accentColor = MaterialTheme.colorScheme.secondary,
                         isLoading = state.isLoadingTracks,
                         testTag = "merger_pick_tracks_btn",

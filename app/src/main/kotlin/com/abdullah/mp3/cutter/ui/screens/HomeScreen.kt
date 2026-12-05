@@ -131,7 +131,7 @@ fun HomeScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = "ON-DEVICE AUDIO ENGINE",
+                                    text = "AUDIO STUDIO",
                                     style = MonoLabelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -144,7 +144,7 @@ fun HomeScreen(
                             color = Color.White
                         )
                         Text(
-                            text = "Frame-exact trimming, multi-track mixing, batch splitting & format transcoding.",
+                            text = "Cut, merge, split & convert audio easily.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.78f)
                         )
@@ -174,7 +174,7 @@ fun HomeScreen(
 
             item {
                 Text(
-                    text = "Audio Studio Tools",
+                    text = "Tools",
                     style = MaterialTheme.typography.titleLarge
                 )
             }
@@ -187,8 +187,8 @@ fun HomeScreen(
                     ) {
                         StudioToolCard(
                             title = "Audio Cutter",
-                            subtitle = "Trim waveform, fade in/out & gain",
-                            badge = "LOSSLESS MP3",
+                            subtitle = "Remove silence or mistakes",
+                            badge = "RECORD CUT",
                             icon = Icons.Rounded.ContentCut,
                             accent = MaterialTheme.colorScheme.primary,
                             testTag = "home_card_cutter",
@@ -197,8 +197,8 @@ fun HomeScreen(
                         )
                         StudioToolCard(
                             title = "Audio Merger",
-                            subtitle = "Join 2+ tracks with crossfade",
-                            badge = "MULTI-TRACK",
+                            subtitle = "Join multiple tracks",
+                            badge = "MERGE",
                             icon = Icons.AutoMirrored.Rounded.CallMerge,
                             accent = MaterialTheme.colorScheme.secondary,
                             testTag = "home_card_merger",
@@ -212,8 +212,8 @@ fun HomeScreen(
                     ) {
                         StudioToolCard(
                             title = "Audio Splitter",
-                            subtitle = "Equal parts, intervals or pins",
-                            badge = "BATCH SPLIT",
+                            subtitle = "Keep only the best part",
+                            badge = "SINGLE SPLIT",
                             icon = Icons.AutoMirrored.Rounded.CallSplit,
                             accent = MaterialTheme.colorScheme.tertiary,
                             testTag = "home_card_splitter",
@@ -221,9 +221,9 @@ fun HomeScreen(
                             modifier = Modifier.weight(1f)
                         )
                         StudioToolCard(
-                            title = "Format Converter",
-                            subtitle = "Convert any audio to MP3 (ABR/VBR/CBR)",
-                            badge = "FFMPEG + LAME",
+                            title = "Converter",
+                            subtitle = "Convert to MP3, M4A, WAV",
+                            badge = "CONVERT",
                             icon = Icons.Rounded.SwapHoriz,
                             accent = StudioMint,
                             testTag = "home_card_converter",

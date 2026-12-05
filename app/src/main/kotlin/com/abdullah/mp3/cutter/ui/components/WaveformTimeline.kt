@@ -214,35 +214,34 @@ fun WaveformRangeEditor(
 fun WaveformSplitCanvas(
     waveform: List<Float>,
     durationMs: Long,
-    rangesMs: List<Pair<Long, Long>>,
-    interactiveMarkers: Boolean,
+    selectedRangeMs: Pair<Long, Long>?,
+    activeRangeMs: Pair<Long, Long>? = null,
     onTapPosition: (Long) -> Unit,
     playheadMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
-    val tertiary = MaterialTheme.colorScheme.tertiary
+    val mutedBar = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
     val surface = MaterialTheme.colorScheme.surfaceContainerHigh
 
     var widthPx by remember { mutableFloatStateOf(1f) }
     val safeDuration = durationMs.coerceAtLeast(1L)
     val playFraction = (playheadMs.toFloat() / safeDuration).coerceIn(0f, 1f)
+    val highlightRange = activeRangeMs ?: selectedRangeMs
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(128.dp)
+            .height(116.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(surface)
             .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
             .testTag("waveform_split_canvas")
-            .pointerInput(durationMs, interactiveMarkers) {
-                if (interactiveMarkers) {
-                    detectTapGestures { offset ->
-                        val frac = (offset.x / widthPx).coerceIn(0f, 1f)
-                        onTapPosition((frac * safeDuration).toLong())
-                    }
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / widthPx).coerceIn(0f, 1f)
+                    onTapPosition((frac * safeDuration).toLong())
                 }
             }
             .padding(14.dp)
@@ -252,13 +251,23 @@ fun WaveformSplitCanvas(
             val barSlot = size.width / bars.size
             val barWidth = (barSlot * 0.58f).coerceAtLeast(2f)
             val centerY = size.height / 2f
-            val palette = listOf(primary, secondary, tertiary)
+
+            if (highlightRange != null) {
+                val left = (highlightRange.first.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                val right = (highlightRange.second.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                drawRoundRect(
+                    color = primary.copy(alpha = 0.16f),
+                    topLeft = Offset(left, 0f),
+                    size = Size((right - left).coerceAtLeast(2f), size.height),
+                    cornerRadius = CornerRadius(10f, 10f)
+                )
+            }
 
             bars.forEachIndexed { idx, amp ->
                 val x = idx * barSlot + (barSlot - barWidth) / 2f
                 val tMs = ((idx.toFloat() / bars.size) * safeDuration).toLong()
-                val segIdx = rangesMs.indexOfFirst { (s, e) -> tMs in s..e }.coerceAtLeast(0)
-                val barColor = palette[segIdx % palette.size]
+                val inSelected = highlightRange == null || (tMs in highlightRange.first..highlightRange.second)
+                val barColor = if (inSelected) primary else mutedBar
                 val barH = (amp.coerceIn(0.08f, 1f) * size.height * 0.85f)
 
                 drawRoundRect(
@@ -269,23 +278,114 @@ fun WaveformSplitCanvas(
                 )
             }
 
-            // Draw split boundary lines
-            rangesMs.drop(1).forEach { (startMs, _) ->
-                val x = (startMs.toFloat() / safeDuration) * size.width
-                drawLine(
-                    color = Color.White,
-                    start = Offset(x, 0f),
-                    end = Offset(x, size.height),
-                    strokeWidth = 4f
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = 8f,
-                    center = Offset(x, 10f)
+            if (highlightRange != null) {
+                listOf(highlightRange.first, highlightRange.second).forEach { boundMs ->
+                    val bx = (boundMs.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(bx, 0f),
+                        end = Offset(bx, size.height),
+                        strokeWidth = 3.5f
+                    )
+                }
+            }
+
+            val px = (playFraction * size.width).coerceIn(0f, size.width)
+            drawLine(
+                color = secondary,
+                start = Offset(px, 0f),
+                end = Offset(px, size.height),
+                strokeWidth = 4f
+            )
+            drawCircle(
+                color = secondary,
+                radius = 7f,
+                center = Offset(px, size.height - 8f)
+            )
+        }
+    }
+}
+
+@Composable
+fun WaveformCutRecorderCanvas(
+    waveform: List<Float>,
+    durationMs: Long,
+    cutRangesMs: List<Pair<Long, Long>>,
+    activeCutRangeMs: Pair<Long, Long>? = null,
+    playheadMs: Long = 0L,
+    onTapPosition: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val errorColor = MaterialTheme.colorScheme.error
+    val surface = MaterialTheme.colorScheme.surfaceContainerHigh
+
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    val safeDuration = durationMs.coerceAtLeast(1L)
+    val playFraction = (playheadMs.toFloat() / safeDuration).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(116.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(surface)
+            .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .testTag("waveform_cut_canvas")
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / widthPx).coerceIn(0f, 1f)
+                    onTapPosition((frac * safeDuration).toLong())
+                }
+            }
+            .padding(14.dp)
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val bars = waveform.ifEmpty { List(80) { 0.45f } }
+            val barSlot = size.width / bars.size
+            val barWidth = (barSlot * 0.58f).coerceAtLeast(2f)
+            val centerY = size.height / 2f
+
+            // Highlight cut-out zones in red
+            cutRangesMs.forEach { (cStart, cEnd) ->
+                val left = (cStart.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                val right = (cEnd.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                drawRoundRect(
+                    color = errorColor.copy(alpha = 0.22f),
+                    topLeft = Offset(left, 0f),
+                    size = Size((right - left).coerceAtLeast(2f), size.height),
+                    cornerRadius = CornerRadius(8f, 8f)
                 )
             }
 
-            // Draw active playhead / slider position
+            if (activeCutRangeMs != null) {
+                val left = (activeCutRangeMs.first.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                val right = (activeCutRangeMs.second.toFloat() / safeDuration).coerceIn(0f, 1f) * size.width
+                drawRoundRect(
+                    color = errorColor.copy(alpha = 0.34f),
+                    topLeft = Offset(left, 0f),
+                    size = Size((right - left).coerceAtLeast(2f), size.height),
+                    cornerRadius = CornerRadius(8f, 8f)
+                )
+            }
+
+            bars.forEachIndexed { idx, amp ->
+                val x = idx * barSlot + (barSlot - barWidth) / 2f
+                val tMs = ((idx.toFloat() / bars.size) * safeDuration).toLong()
+                val isCutOut = cutRangesMs.any { (s, e) -> tMs in s..e } ||
+                    (activeCutRangeMs != null && tMs in activeCutRangeMs.first..activeCutRangeMs.second)
+                val barColor = if (isCutOut) errorColor.copy(alpha = 0.65f) else primary
+                val barH = (amp.coerceIn(0.08f, 1f) * size.height * 0.85f)
+
+                drawRoundRect(
+                    color = barColor,
+                    topLeft = Offset(x, centerY - barH / 2f),
+                    size = Size(barWidth, barH),
+                    cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                )
+            }
+
             val px = (playFraction * size.width).coerceIn(0f, size.width)
             drawLine(
                 color = secondary,

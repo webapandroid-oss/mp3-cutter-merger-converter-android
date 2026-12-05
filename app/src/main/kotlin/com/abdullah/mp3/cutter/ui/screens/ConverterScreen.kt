@@ -88,26 +88,9 @@ fun ConverterScreen(
         ) {
             item {
                 Text(
-                    text = "Audio Format Converter",
+                    text = "Format Converter",
                     style = MaterialTheme.typography.headlineSmall
                 )
-                Text(
-                    text = "Convert OGG, OPUS, M4A, AAC, FLAC, WMA, WAV, AMR, WV and more to MP3 (ABR, VBR, CBR) or studio formats.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(6.dp))
-                Surface(
-                    color = StudioMint.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = NativeAudioBridge.converterEngineSummary(),
-                        style = MonoLabelSmall,
-                        color = StudioMint,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
             }
 
             val track = state.track
@@ -115,8 +98,8 @@ fun ConverterScreen(
                 item {
                     EmptyAudioPickerCard(
                         title = "Select Audio to Convert",
-                        subtitle = "Supports OGG, OPUS, M4A, AAC, FLAC, WMA, WAV, AMR, WV, MP3 & more",
-                        buttonLabel = "Choose Audio File",
+                        subtitle = "Choose an audio file",
+                        buttonLabel = "Choose File",
                         accentColor = StudioMint,
                         isLoading = state.isLoadingTrack,
                         testTag = "converter_pick_audio_btn",
@@ -140,22 +123,16 @@ fun ConverterScreen(
                         ),
                         shape = RoundedCornerShape(18.dp)
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Source Stream Telemetry", style = MaterialTheme.typography.titleSmall)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                TelemetryBadge("FORMAT", track.extension.uppercase())
-                                TelemetryBadge("DURATION", formatDuration(track.durationMs))
-                                TelemetryBadge("RATE", "${track.sampleRate / 1000.0} kHz")
-                                TelemetryBadge("SIZE", formatFileSize(track.sizeBytes))
-                            }
+                            TelemetryBadge("FORMAT", track.extension.uppercase())
+                            TelemetryBadge("LENGTH", formatDuration(track.durationMs))
+                            TelemetryBadge("RATE", "${track.sampleRate / 1000.0} kHz")
+                            TelemetryBadge("SIZE", formatFileSize(track.sizeBytes))
                         }
                     }
                 }

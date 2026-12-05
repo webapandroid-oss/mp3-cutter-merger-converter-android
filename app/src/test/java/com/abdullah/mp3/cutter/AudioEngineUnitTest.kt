@@ -3,11 +3,14 @@ package com.abdullah.mp3.cutter
 import com.abdullah.mp3.cutter.audio.Mp3FrameEngine
 import com.abdullah.mp3.cutter.model.Mp3BitrateMode
 import com.abdullah.mp3.cutter.model.Mp3EncodingSpecs
+import com.abdullah.mp3.cutter.model.RecordedSplitSegment
 import com.abdullah.mp3.cutter.model.SampleRateOption
 import com.abdullah.mp3.cutter.model.SplitMode
 import com.abdullah.mp3.cutter.model.VbrQualityOption
+import com.abdullah.mp3.cutter.model.computeKeptRangesAfterCuts
 import com.abdullah.mp3.cutter.model.computeSplitRanges
 import com.abdullah.mp3.cutter.model.formatMinSecWords
+import com.abdullah.mp3.cutter.model.mergeCutSegments
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -42,7 +45,7 @@ class AudioEngineUnitTest {
     }
 
     @Test
-    fun `cutMp3Lossless and mergeMp3Lossless produce valid frame stream`() {
+    fun `cutMp3Lossless, cutOutMp3Lossless, and mergeMp3Lossless produce valid frame stream`() {
         val tempDir = createTempDirectory(prefix = "mp3_test").toFile()
         try {
             val frame = buildValidMp3Frame()
@@ -63,6 +66,17 @@ class AudioEngineUnitTest {
             assertTrue(cutMeta!!.frameCount in 35..42)
             assertTrue(cutMs in 900L..1150L)
 
+            val cleanFile = File(tempDir, "clean.mp3")
+            val cleanMs = Mp3FrameEngine.cutOutMp3Lossless(
+                inputFile = srcFile,
+                outputFile = cleanFile,
+                keepRangesMs = listOf(0L to 800L, 1600L to 2612L)
+            ) {}
+            val cleanMeta = Mp3FrameEngine.inspectMp3(cleanFile)
+            assertNotNull(cleanMeta)
+            assertTrue(cleanMeta!!.frameCount in 64..74)
+            assertTrue(cleanMs in 1600L..1950L)
+
             val mergedFile = File(tempDir, "merged.mp3")
             Mp3FrameEngine.mergeMp3Lossless(listOf(cutFile, cutFile), mergedFile) {}
             val mergedMeta = Mp3FrameEngine.inspectMp3(mergedFile)
@@ -71,6 +85,32 @@ class AudioEngineUnitTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `mergeCutSegments and computeKeptRangesAfterCuts remove unwanted ranges cleanly`() {
+        val cuts = listOf(
+            RecordedSplitSegment(25_000L, 32_000L),
+            RecordedSplitSegment(31_900L, 40_000L),
+            RecordedSplitSegment(80_000L, 90_000L)
+        )
+        val merged = mergeCutSegments(cuts, durationMs = 120_000L)
+        assertEquals(
+            listOf(RecordedSplitSegment(25_000L, 40_000L), RecordedSplitSegment(80_000L, 90_000L)),
+            merged
+        )
+        assertEquals(
+            listOf(0L to 25_000L, 40_000L to 80_000L, 90_000L to 120_000L),
+            computeKeptRangesAfterCuts(120_000L, cuts)
+        )
+        // Cutting start & end leaves middle cleanly
+        assertEquals(
+            listOf(10_000L to 100_000L),
+            computeKeptRangesAfterCuts(
+                120_000L,
+                listOf(RecordedSplitSegment(0L, 10_000L), RecordedSplitSegment(100_000L, 120_000L))
+            )
+        )
     }
 
     @Test

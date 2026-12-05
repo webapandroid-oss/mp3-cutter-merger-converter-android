@@ -250,3 +250,55 @@ fun computeSplitRanges(
         }
     }
 }
+
+fun mergeCutSegments(
+    segments: List<RecordedSplitSegment>,
+    durationMs: Long
+): List<RecordedSplitSegment> {
+    if (durationMs <= 0L || segments.isEmpty()) return emptyList()
+    val normalized = segments
+        .mapNotNull { seg ->
+            val s = minOf(seg.startMs, seg.endMs).coerceIn(0L, durationMs)
+            val e = maxOf(seg.startMs, seg.endMs).coerceIn(0L, durationMs)
+            if (e - s >= 200L) RecordedSplitSegment(s, e) else null
+        }
+        .sortedBy { it.startMs }
+
+    if (normalized.isEmpty()) return emptyList()
+    val merged = mutableListOf<RecordedSplitSegment>()
+    for (seg in normalized) {
+        val last = merged.lastOrNull()
+        if (last != null && seg.startMs <= last.endMs + 200L) {
+            merged[merged.lastIndex] = RecordedSplitSegment(
+                startMs = last.startMs,
+                endMs = maxOf(last.endMs, seg.endMs)
+            )
+        } else {
+            merged += seg
+        }
+    }
+    return merged
+}
+
+fun computeKeptRangesAfterCuts(
+    durationMs: Long,
+    cutOutSegments: List<RecordedSplitSegment>
+): List<Pair<Long, Long>> {
+    if (durationMs <= 0L) return emptyList()
+    val mergedCuts = mergeCutSegments(cutOutSegments, durationMs)
+    if (mergedCuts.isEmpty()) return listOf(0L to durationMs)
+
+    val kept = mutableListOf<Pair<Long, Long>>()
+    var cursor = 0L
+    for (cut in mergedCuts) {
+        if (cut.startMs - cursor >= 200L) {
+            kept += cursor to cut.startMs
+        }
+        cursor = maxOf(cursor, cut.endMs)
+    }
+    if (durationMs - cursor >= 200L) {
+        kept += cursor to durationMs
+    }
+    return kept
+}
+

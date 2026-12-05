@@ -25,6 +25,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
     private var mediaPlayer: MediaPlayer? = null
     private var tickerJob: Job? = null
     private var rangeEndMs: Long = Long.MAX_VALUE
+    private var skipRangesMs: List<Pair<Long, Long>> = emptyList()
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
@@ -35,14 +36,15 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         title: String,
         uri: Uri,
         startMs: Long = 0L,
-        endMs: Long = Long.MAX_VALUE
+        endMs: Long = Long.MAX_VALUE,
+        skipRanges: List<Pair<Long, Long>> = emptyList()
     ) {
         if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
             if (_state.value.isPlaying) {
                 pause()
                 return
             } else {
-                resume(startMs, endMs)
+                resume(startMs, endMs, skipRanges)
                 return
             }
         }
@@ -54,7 +56,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
                 if (startMs > 0L) seekTo(startMs.toInt())
                 start()
             }
-            attachPlayer(mp, sourceId, title, startMs, endMs)
+            attachPlayer(mp, sourceId, title, startMs, endMs, skipRanges)
         } catch (_: Exception) {
             stop()
         }
@@ -65,7 +67,9 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         sourceId: String,
         title: String,
         uri: Uri,
-        positionMs: Long
+        positionMs: Long,
+        endMs: Long = Long.MAX_VALUE,
+        skipRanges: List<Pair<Long, Long>> = emptyList()
     ) {
         val safePos = positionMs.coerceAtLeast(0L)
         if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
@@ -79,7 +83,8 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
             if (kotlin.math.abs(mp.currentPosition.toLong() - clamped) > 150L) {
                 mp.seekTo(clamped.toInt())
             }
-            rangeEndMs = Long.MAX_VALUE
+            rangeEndMs = endMs
+            skipRangesMs = skipRanges
             mp.start()
             _state.value = _state.value.copy(isPlaying = true, positionMs = clamped)
             startTicker()
@@ -91,7 +96,8 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
             title = title,
             uri = uri,
             startMs = safePos,
-            endMs = Long.MAX_VALUE
+            endMs = endMs,
+            skipRanges = skipRanges
         )
     }
 
@@ -107,7 +113,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
                 pause()
                 return
             } else {
-                resume(startMs, endMs)
+                resume(startMs, endMs, emptyList())
                 return
             }
         }
@@ -119,7 +125,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
                 if (startMs > 0L) seekTo(startMs.toInt())
                 start()
             }
-            attachPlayer(mp, sourceId, title, startMs, endMs)
+            attachPlayer(mp, sourceId, title, startMs, endMs, emptyList())
         } catch (_: Exception) {
             stop()
         }
@@ -130,9 +136,11 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         sourceId: String,
         title: String,
         startMs: Long,
-        endMs: Long
+        endMs: Long,
+        skipRanges: List<Pair<Long, Long>>
     ) {
         rangeEndMs = endMs
+        skipRangesMs = skipRanges
         mediaPlayer = mp
         mp.setOnCompletionListener {
             _state.value = _state.value.copy(isPlaying = false, positionMs = 0L)
@@ -148,9 +156,14 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         startTicker()
     }
 
-    private fun resume(startMs: Long, endMs: Long) {
+    private fun resume(
+        startMs: Long,
+        endMs: Long,
+        skipRanges: List<Pair<Long, Long>>
+    ) {
         val mp = mediaPlayer ?: return
         rangeEndMs = endMs
+        skipRangesMs = skipRanges
         val current = mp.currentPosition.toLong()
         if (current < startMs || current >= endMs) {
             mp.seekTo(startMs.toInt())
@@ -193,6 +206,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         }
         mediaPlayer = null
         rangeEndMs = Long.MAX_VALUE
+        skipRangesMs = emptyList()
         _state.value = PlayerState()
     }
 
@@ -201,7 +215,22 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         tickerJob = scope.launch(Dispatchers.Main) {
             while (true) {
                 val mp = mediaPlayer ?: break
-                val pos = mp.currentPosition.toLong()
+                var pos = mp.currentPosition.toLong()
+                val dur = mp.duration.toLong().coerceAtLeast(0L)
+
+                if (skipRangesMs.isNotEmpty()) {
+                    val skipped = skipRangesMs.firstOrNull { (s, e) -> pos >= s && pos < e }
+                    if (skipped != null) {
+                        if (dur > 0L && skipped.second >= dur - 100L) {
+                            mp.pause()
+                            _state.value = _state.value.copy(isPlaying = false, positionMs = skipped.first)
+                            break
+                        }
+                        mp.seekTo(skipped.second.toInt())
+                        pos = skipped.second
+                    }
+                }
+
                 if (pos >= rangeEndMs) {
                     mp.pause()
                     _state.value = _state.value.copy(isPlaying = false, positionMs = rangeEndMs)
@@ -210,7 +239,7 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
                 _state.value = _state.value.copy(
                     isPlaying = mp.isPlaying,
                     positionMs = pos,
-                    durationMs = mp.duration.toLong()
+                    durationMs = dur
                 )
                 if (!mp.isPlaying) break
                 delay(40L)

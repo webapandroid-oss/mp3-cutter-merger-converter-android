@@ -20,9 +20,10 @@ import com.abdullah.mp3.cutter.model.OutputFormat
 import com.abdullah.mp3.cutter.model.ProcessingState
 import com.abdullah.mp3.cutter.model.RecordedSplitSegment
 import com.abdullah.mp3.cutter.model.SampleRateOption
-import com.abdullah.mp3.cutter.model.SplitMode
 import com.abdullah.mp3.cutter.model.VbrQualityOption
+import com.abdullah.mp3.cutter.model.computeKeptRangesAfterCuts
 import com.abdullah.mp3.cutter.model.formatMinSecWords
+import com.abdullah.mp3.cutter.model.mergeCutSegments
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,8 +35,14 @@ import java.io.File
 
 data class CutterUiState(
     val track: AudioTrackInfo? = null,
-    val startMs: Long = 0L,
-    val endMs: Long = 0L,
+    val sliderPositionMs: Long = 0L,
+    val isCutRecordingArmed: Boolean = false,
+    val isCutRecordingActive: Boolean = false,
+    val recordedCutStartMs: Long? = null,
+    val recordedCutEndMs: Long? = null,
+    val cutOutSegments: List<RecordedSplitSegment> = emptyList(),
+    val lastCutSummary: String? = null,
+    val cutFeedbackMessage: String? = null,
     val outputFormat: OutputFormat = OutputFormat.MP3,
     val bitrate: BitrateOption = BitrateOption.KBPS_192,
     val fadeInMs: Long = 0L,
@@ -43,7 +50,15 @@ data class CutterUiState(
     val volumeGain: Float = 1.0f,
     val outputName: String = "",
     val isLoadingTrack: Boolean = false
-)
+) {
+    fun computeKeptRanges(): List<Pair<Long, Long>> =
+        computeKeptRangesAfterCuts(
+            durationMs = track?.durationMs ?: 0L,
+            cutOutSegments = cutOutSegments
+        )
+
+    fun totalKeptDurationMs(): Long = computeKeptRanges().sumOf { (s, e) -> (e - s).coerceAtLeast(0L) }
+}
 
 data class MergerUiState(
     val tracks: List<AudioTrackInfo> = emptyList(),
@@ -56,33 +71,19 @@ data class MergerUiState(
 
 data class SplitterUiState(
     val track: AudioTrackInfo? = null,
-    val mode: SplitMode = SplitMode.CUSTOM_MARKERS,
-    val equalParts: Int = 3,
-    val fixedIntervalSec: Int = 30,
-    val customMarkersMs: List<Long> = emptyList(),
     val sliderPositionMs: Long = 0L,
     val isSplitRecordingArmed: Boolean = false,
     val isSplitRecordingActive: Boolean = false,
     val recordedStartMs: Long? = null,
     val recordedEndMs: Long? = null,
-    val calculatedSegments: List<RecordedSplitSegment> = emptyList(),
+    val splitSegment: RecordedSplitSegment? = null,
     val lastCalculatedSummary: String? = null,
-    val lastCalculatedDurationMs: Long? = null,
     val recordFeedbackMessage: String? = null,
     val outputFormat: OutputFormat = OutputFormat.MP3,
     val bitrate: BitrateOption = BitrateOption.KBPS_192,
     val outputPrefix: String = "",
     val isLoadingTrack: Boolean = false
-) {
-    fun computeRanges(): List<Pair<Long, Long>> =
-        com.abdullah.mp3.cutter.model.computeSplitRanges(
-            durationMs = track?.durationMs ?: 0L,
-            mode = mode,
-            equalParts = equalParts,
-            fixedIntervalSec = fixedIntervalSec,
-            customMarkersMs = customMarkersMs
-        )
-}
+)
 
 data class ConverterUiState(
     val track: AudioTrackInfo? = null,
@@ -127,34 +128,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private var wasSplitterPlaying = false
+    private var wasCutterPlaying = false
 
     init {
         refreshExports()
         viewModelScope.launch {
             player.state.collect { pState ->
-                val cur = _splitter.value
-                val track = cur.track ?: return@collect
-                val splitterSourceId = "splitter_${track.id}"
-                if (pState.activeSourceId == splitterSourceId) {
+                // Splitter live slider sync
+                val sCur = _splitter.value
+                val sTrack = sCur.track
+                val splitterSourceId = sTrack?.let { "splitter_${it.id}" }
+                if (sTrack != null && pState.activeSourceId == splitterSourceId) {
                     if (pState.isPlaying) {
                         wasSplitterPlaying = true
                         _splitter.update {
-                            if (it.track?.id == track.id) {
-                                it.copy(sliderPositionMs = pState.positionMs.coerceIn(0L, track.durationMs))
+                            if (it.track?.id == sTrack.id) {
+                                it.copy(sliderPositionMs = pState.positionMs.coerceIn(0L, sTrack.durationMs))
                             } else {
                                 it
                             }
                         }
                     } else if (wasSplitterPlaying) {
                         wasSplitterPlaying = false
-                        // Playback ended naturally or paused externally (e.g. mini-player)
-                        val pos = if (pState.positionMs == 0L && cur.sliderPositionMs > 1000L) {
-                            track.durationMs
+                        val pos = if (pState.positionMs == 0L && sCur.sliderPositionMs > 1000L) {
+                            sTrack.durationMs
                         } else {
-                            pState.positionMs.coerceIn(0L, track.durationMs)
+                            pState.positionMs.coerceIn(0L, sTrack.durationMs)
                         }
                         _splitter.update {
-                            if (it.track?.id == track.id) {
+                            if (it.track?.id == sTrack.id) {
                                 it.copy(
                                     sliderPositionMs = pos,
                                     recordedEndMs = if (it.isSplitRecordingActive) pos else it.recordedEndMs,
@@ -167,6 +169,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 } else {
                     wasSplitterPlaying = false
+                }
+
+                // Cutter live slider sync
+                val cCur = _cutter.value
+                val cTrack = cCur.track
+                val cutterSourceId = cTrack?.let { "cutter_${it.id}" }
+                if (cTrack != null && pState.activeSourceId == cutterSourceId) {
+                    if (pState.isPlaying) {
+                        wasCutterPlaying = true
+                        _cutter.update {
+                            if (it.track?.id == cTrack.id) {
+                                it.copy(sliderPositionMs = pState.positionMs.coerceIn(0L, cTrack.durationMs))
+                            } else {
+                                it
+                            }
+                        }
+                    } else if (wasCutterPlaying) {
+                        wasCutterPlaying = false
+                        val pos = if (pState.positionMs == 0L && cCur.sliderPositionMs > 1000L) {
+                            cTrack.durationMs
+                        } else {
+                            pState.positionMs.coerceIn(0L, cTrack.durationMs)
+                        }
+                        _cutter.update {
+                            if (it.track?.id == cTrack.id) {
+                                it.copy(
+                                    sliderPositionMs = pos,
+                                    recordedCutEndMs = if (it.isCutRecordingActive) pos else it.recordedCutEndMs,
+                                    isCutRecordingActive = false
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    }
+                } else {
+                    wasCutterPlaying = false
                 }
             }
         }
@@ -182,19 +221,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _processing.value = ProcessingState.Idle
     }
 
-    // --- Cutter Actions ---
+    // --- Cutter Actions (Record-Based Cutting) ---
     fun loadCutterTrack(uri: Uri) {
         viewModelScope.launch {
             _cutter.update { it.copy(isLoadingTrack = true) }
             runCatching {
                 AudioCodecEngine.inspectTrack(appContext, uri)
             }.onSuccess { info ->
+                val curPlayerId = player.state.value.activeSourceId
+                if (curPlayerId?.startsWith("cutter_") == true) {
+                    player.stop()
+                }
                 val base = info.displayName.substringBeforeLast('.') + "_cut"
                 val defaultFmt = if (info.isMp3) OutputFormat.MP3 else OutputFormat.M4A_AAC
                 _cutter.value = CutterUiState(
                     track = info,
-                    startMs = 0L,
-                    endMs = info.durationMs,
+                    sliderPositionMs = 0L,
                     outputFormat = defaultFmt,
                     outputName = base,
                     isLoadingTrack = false
@@ -206,25 +248,197 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateCutterRange(startMs: Long, endMs: Long) {
-        val dur = _cutter.value.track?.durationMs ?: return
-        val clampedStart = startMs.coerceIn(0L, maxOf(0L, dur - 200L))
-        val clampedEnd = endMs.coerceIn(clampedStart + 200L, dur)
-        _cutter.update { it.copy(startMs = clampedStart, endMs = clampedEnd) }
+    fun seekCutterSlider(ms: Long) {
+        val cur = _cutter.value
+        val track = cur.track ?: return
+        val clamped = ms.coerceIn(0L, track.durationMs)
+        val cutterSourceId = "cutter_${track.id}"
+        if (player.state.value.activeSourceId == cutterSourceId) {
+            player.seekTo(clamped)
+        }
+        val isPlayingCutter = player.state.value.activeSourceId == cutterSourceId && player.state.value.isPlaying
+        _cutter.update {
+            it.copy(
+                sliderPositionMs = clamped,
+                recordedCutStartMs = if (it.isCutRecordingArmed && !isPlayingCutter && it.recordedCutEndMs == null) {
+                    clamped
+                } else {
+                    it.recordedCutStartMs
+                },
+                cutFeedbackMessage = null
+            )
+        }
     }
 
-    fun nudgeCutterStart(deltaMs: Long) {
-        val state = _cutter.value
-        val dur = state.track?.durationMs ?: return
-        val newStart = (state.startMs + deltaMs).coerceIn(0L, maxOf(0L, state.endMs - 200L))
-        _cutter.update { it.copy(startMs = newStart.coerceAtMost(dur)) }
+    fun toggleRecordCuttingSound() {
+        val cur = _cutter.value
+        val track = cur.track ?: return
+        val cutterSourceId = "cutter_${track.id}"
+        val pState = player.state.value
+        val isPlayingCutter = pState.activeSourceId == cutterSourceId && pState.isPlaying
+        val currentPos = if (pState.activeSourceId == cutterSourceId) {
+            pState.positionMs.coerceIn(0L, track.durationMs)
+        } else {
+            cur.sliderPositionMs.coerceIn(0L, track.durationMs)
+        }
+
+        if (!cur.isCutRecordingArmed && !cur.isCutRecordingActive) {
+            _cutter.update {
+                it.copy(
+                    isCutRecordingArmed = true,
+                    isCutRecordingActive = isPlayingCutter,
+                    recordedCutStartMs = currentPos,
+                    recordedCutEndMs = null,
+                    cutFeedbackMessage = null
+                )
+            }
+        } else {
+            _cutter.update {
+                it.copy(
+                    isCutRecordingArmed = false,
+                    isCutRecordingActive = false,
+                    recordedCutStartMs = null,
+                    recordedCutEndMs = null,
+                    cutFeedbackMessage = null
+                )
+            }
+        }
     }
 
-    fun nudgeCutterEnd(deltaMs: Long) {
-        val state = _cutter.value
-        val dur = state.track?.durationMs ?: return
-        val newEnd = (state.endMs + deltaMs).coerceIn(minOf(dur, state.startMs + 200L), dur)
-        _cutter.update { it.copy(endMs = newEnd) }
+    fun toggleCutterPlayback() {
+        val cur = _cutter.value
+        val track = cur.track ?: return
+        val cutterSourceId = "cutter_${track.id}"
+        val pState = player.state.value
+        val isPlayingCutter = pState.activeSourceId == cutterSourceId && pState.isPlaying
+
+        if (isPlayingCutter) {
+            val pausePos = pState.positionMs.coerceIn(0L, track.durationMs)
+            wasCutterPlaying = false
+            player.pause()
+            _cutter.update {
+                it.copy(
+                    sliderPositionMs = pausePos,
+                    recordedCutEndMs = if (it.isCutRecordingArmed || it.isCutRecordingActive) pausePos else it.recordedCutEndMs,
+                    isCutRecordingActive = false
+                )
+            }
+        } else {
+            val startPos = cur.sliderPositionMs.coerceIn(0L, track.durationMs)
+            if (cur.isCutRecordingArmed) {
+                _cutter.update {
+                    it.copy(
+                        isCutRecordingActive = true,
+                        recordedCutStartMs = startPos,
+                        recordedCutEndMs = null,
+                        cutFeedbackMessage = null
+                    )
+                }
+            }
+            wasCutterPlaying = true
+            player.playUriFrom(
+                context = appContext,
+                sourceId = cutterSourceId,
+                title = track.displayName,
+                uri = track.uri,
+                positionMs = startPos
+            )
+        }
+    }
+
+    fun calculateAndCut() {
+        val cur = _cutter.value
+        val track = cur.track ?: return
+        val cutterSourceId = "cutter_${track.id}"
+        val pState = player.state.value
+        val isPlayingCutter = pState.activeSourceId == cutterSourceId && pState.isPlaying
+
+        val liveEndPos = if (isPlayingCutter) {
+            val nowPos = pState.positionMs.coerceIn(0L, track.durationMs)
+            wasCutterPlaying = false
+            player.pause()
+            nowPos
+        } else {
+            cur.recordedCutEndMs ?: cur.sliderPositionMs.coerceIn(0L, track.durationMs)
+        }
+
+        val startCandidate = cur.recordedCutStartMs ?: 0L
+        val cutStart = minOf(startCandidate, liveEndPos).coerceIn(0L, track.durationMs)
+        val cutEnd = maxOf(startCandidate, liveEndPos).coerceIn(0L, track.durationMs)
+        val cutLen = cutEnd - cutStart
+
+        if (cutLen < 400L) {
+            _cutter.update {
+                it.copy(
+                    sliderPositionMs = liveEndPos,
+                    isCutRecordingActive = false,
+                    cutFeedbackMessage = "Play at least 1 second of the sound you want to cut."
+                )
+            }
+            return
+        }
+
+        val candidateMerged = mergeCutSegments(
+            segments = cur.cutOutSegments + RecordedSplitSegment(cutStart, cutEnd),
+            durationMs = track.durationMs
+        )
+        val candidateKept = computeKeptRangesAfterCuts(track.durationMs, candidateMerged)
+        if (candidateKept.isEmpty()) {
+            _cutter.update {
+                it.copy(
+                    isCutRecordingActive = false,
+                    cutFeedbackMessage = "Cannot remove the entire audio track."
+                )
+            }
+            return
+        }
+
+        val keptDur = candidateKept.sumOf { (s, e) -> e - s }
+        val summary = "Cut ${formatMinSecWords(cutStart)} to ${formatMinSecWords(cutEnd)} • Remaining: ${formatMinSecWords(keptDur)}"
+
+        _cutter.update {
+            it.copy(
+                sliderPositionMs = cutEnd.coerceIn(0L, track.durationMs),
+                isCutRecordingArmed = false,
+                isCutRecordingActive = false,
+                recordedCutStartMs = null,
+                recordedCutEndMs = null,
+                cutOutSegments = candidateMerged,
+                lastCutSummary = summary,
+                cutFeedbackMessage = null
+            )
+        }
+    }
+
+    fun removeCutSegment(index: Int) {
+        _cutter.update { cur ->
+            val track = cur.track ?: return@update cur
+            val next = cur.cutOutSegments.toMutableList()
+            if (index in next.indices) {
+                next.removeAt(index)
+            }
+            val merged = mergeCutSegments(next, track.durationMs)
+            val keptDur = computeKeptRangesAfterCuts(track.durationMs, merged).sumOf { (s, e) -> e - s }
+            cur.copy(
+                cutOutSegments = merged,
+                lastCutSummary = if (merged.isEmpty()) null else "${merged.size} cut(s) • Remaining: ${formatMinSecWords(keptDur)}",
+                cutFeedbackMessage = null
+            )
+        }
+    }
+
+    fun clearAllCuts() {
+        _cutter.update {
+            it.copy(
+                cutOutSegments = emptyList(),
+                lastCutSummary = null,
+                isCutRecordingArmed = false,
+                isCutRecordingActive = false,
+                recordedCutStartMs = null,
+                recordedCutEndMs = null,
+                cutFeedbackMessage = null
+            )
+        }
     }
 
     fun setCutterFormat(format: OutputFormat) {
@@ -251,31 +465,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _cutter.update { it.copy(outputName = name) }
     }
 
-    fun previewCutterSelection() {
+    fun previewCleanCutterAudio() {
         val state = _cutter.value
         val track = state.track ?: return
+        val kept = state.computeKeptRanges()
+        if (kept.isEmpty()) return
+        val skipRanges = state.cutOutSegments.map { it.startMs to it.endMs }
+        val previewSourceId = "cutter_clean_${track.id}"
         player.playUri(
             context = appContext,
-            sourceId = "cutter_${track.id}",
-            title = track.displayName,
+            sourceId = previewSourceId,
+            title = "${track.displayName} (Clean)",
             uri = track.uri,
-            startMs = state.startMs,
-            endMs = state.endMs
+            startMs = kept.first().first,
+            endMs = kept.last().second,
+            skipRanges = skipRanges
         )
     }
 
     fun exportCut() {
         val state = _cutter.value
         val track = state.track ?: return
+        val keepRanges = state.computeKeptRanges()
+        if (keepRanges.isEmpty()) return
         player.stop()
         viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Preparing audio cutter...")
+            _processing.value = ProcessingState.Running(0f, "Cutting selected audio...")
             runCatching {
-                AudioCodecEngine.cutAudio(
+                AudioCodecEngine.cutKeepingRanges(
                     context = appContext,
                     track = track,
-                    startMs = state.startMs,
-                    endMs = state.endMs,
+                    keepRangesMs = keepRanges,
                     outputFormat = state.outputFormat,
                     bitrateBps = state.bitrate.bps,
                     fadeInMs = state.fadeInMs,
@@ -289,7 +509,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _exports.value = repository.addExports(listOf(exported))
                 _processing.value = ProcessingState.Success(
                     outputs = listOf(exported),
-                    summary = "Trimmed clip saved as ${exported.fileName}"
+                    summary = "Saved clean audio: ${exported.fileName}"
                 )
             }.onFailure { err ->
                 _processing.value = ProcessingState.Error(err.message ?: "Failed to cut audio.")
@@ -387,7 +607,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // --- Splitter Actions ---
+    // --- Splitter Actions (Single Smart Split Only) ---
     fun loadSplitterTrack(uri: Uri) {
         viewModelScope.launch {
             _splitter.update { it.copy(isLoadingTrack = true) }
@@ -397,14 +617,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (curPlayerId?.startsWith("splitter_") == true) {
                         player.stop()
                     }
-                    val prefix = info.displayName.substringBeforeLast('.')
+                    val prefix = info.displayName.substringBeforeLast('.') + "_split"
                     val defaultFmt = if (info.isMp3) OutputFormat.MP3 else OutputFormat.M4A_AAC
                     _splitter.value = SplitterUiState(
                         track = info,
-                        mode = SplitMode.CUSTOM_MARKERS,
                         outputFormat = defaultFmt,
                         outputPrefix = prefix,
-                        customMarkersMs = emptyList(),
                         sliderPositionMs = 0L,
                         isLoadingTrack = false
                     )
@@ -450,26 +668,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (!cur.isSplitRecordingArmed && !cur.isSplitRecordingActive) {
-            if (isPlayingSplitter) {
-                _splitter.update {
-                    it.copy(
-                        isSplitRecordingArmed = true,
-                        isSplitRecordingActive = true,
-                        recordedStartMs = currentPos,
-                        recordedEndMs = null,
-                        recordFeedbackMessage = null
-                    )
-                }
-            } else {
-                _splitter.update {
-                    it.copy(
-                        isSplitRecordingArmed = true,
-                        isSplitRecordingActive = false,
-                        recordedStartMs = currentPos,
-                        recordedEndMs = null,
-                        recordFeedbackMessage = null
-                    )
-                }
+            _splitter.update {
+                it.copy(
+                    isSplitRecordingArmed = true,
+                    isSplitRecordingActive = isPlayingSplitter,
+                    recordedStartMs = currentPos,
+                    recordedEndMs = null,
+                    recordFeedbackMessage = null
+                )
             }
         } else {
             _splitter.update {
@@ -551,105 +757,54 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     sliderPositionMs = liveEndPos,
                     isSplitRecordingActive = false,
-                    recordFeedbackMessage = "Tap Record Split Time, press Play, then Pause after at least 1 second before calculating."
+                    recordFeedbackMessage = "Play at least 1 second before calculating."
                 )
             }
             return
         }
 
-        val updatedMarkers = cur.customMarkersMs.toMutableList()
-        val minBoundary = 500L
-        val maxBoundary = (track.durationMs - 500L).coerceAtLeast(minBoundary)
-        listOf(startMs, endMs).forEach { candidate ->
-            if (candidate in minBoundary..maxBoundary) {
-                val alreadyExists = updatedMarkers.any { kotlin.math.abs(it - candidate) < 400L }
-                if (!alreadyExists) {
-                    updatedMarkers += candidate
-                }
-            }
-        }
-        updatedMarkers.sort()
-
-        val newSegment = RecordedSplitSegment(startMs, endMs)
-        val updatedSegments = if (cur.calculatedSegments.any {
-                kotlin.math.abs(it.startMs - startMs) < 300L && kotlin.math.abs(it.endMs - endMs) < 300L
-            }
-        ) {
-            cur.calculatedSegments
-        } else {
-            (cur.calculatedSegments + newSegment).sortedBy { it.startMs }
-        }
-
-        val summary = "Split calculated: from ${formatMinSecWords(startMs)} to ${formatMinSecWords(endMs)} (${formatMinSecWords(segLength)})"
+        val singleSplit = RecordedSplitSegment(startMs, endMs)
+        val summary = "From ${formatMinSecWords(startMs)} to ${formatMinSecWords(endMs)} (${formatMinSecWords(segLength)})"
 
         _splitter.update {
             it.copy(
-                mode = SplitMode.CUSTOM_MARKERS,
-                customMarkersMs = updatedMarkers,
                 sliderPositionMs = liveEndPos,
                 isSplitRecordingArmed = false,
                 isSplitRecordingActive = false,
                 recordedStartMs = startMs,
                 recordedEndMs = endMs,
-                calculatedSegments = updatedSegments,
+                splitSegment = singleSplit,
                 lastCalculatedSummary = summary,
-                lastCalculatedDurationMs = segLength,
                 recordFeedbackMessage = null
             )
         }
     }
 
-    fun applyRecordedLengthAsInterval() {
-        val durMs = _splitter.value.lastCalculatedDurationMs ?: return
-        val sec = ((durMs + 500L) / 1000L).toInt().coerceIn(5, 600)
-        _splitter.update {
-            it.copy(
-                mode = SplitMode.FIXED_INTERVAL,
-                fixedIntervalSec = sec
-            )
-        }
+    fun previewSplitterSegment() {
+        val state = _splitter.value
+        val track = state.track ?: return
+        val seg = state.splitSegment ?: return
+        player.playUri(
+            context = appContext,
+            sourceId = "splitter_preview_${track.id}",
+            title = "${track.displayName} (Split)",
+            uri = track.uri,
+            startMs = seg.startMs,
+            endMs = seg.endMs
+        )
     }
 
-    fun clearCalculatedSplits() {
+    fun clearCalculatedSplit() {
         _splitter.update {
             it.copy(
-                mode = SplitMode.CUSTOM_MARKERS,
-                customMarkersMs = emptyList(),
-                calculatedSegments = emptyList(),
+                splitSegment = null,
                 lastCalculatedSummary = null,
-                lastCalculatedDurationMs = null,
                 isSplitRecordingArmed = false,
                 isSplitRecordingActive = false,
                 recordedStartMs = null,
                 recordedEndMs = null,
                 recordFeedbackMessage = null
             )
-        }
-    }
-
-    fun setSplitMode(mode: SplitMode) {
-        _splitter.update { it.copy(mode = mode) }
-    }
-
-    fun setSplitEqualParts(parts: Int) {
-        _splitter.update { it.copy(equalParts = parts.coerceIn(2, 12)) }
-    }
-
-    fun setSplitFixedInterval(sec: Int) {
-        _splitter.update { it.copy(fixedIntervalSec = sec.coerceIn(5, 600)) }
-    }
-
-    fun toggleCustomSplitMarker(ms: Long) {
-        _splitter.update { cur ->
-            val dur = cur.track?.durationMs ?: return@update cur
-            val safeMs = ms.coerceIn(500L, maxOf(500L, dur - 500L))
-            val existing = cur.customMarkersMs.firstOrNull { kotlin.math.abs(it - safeMs) < 1200L }
-            val updated = if (existing != null) {
-                cur.customMarkersMs - existing
-            } else {
-                (cur.customMarkersMs + safeMs).sorted()
-            }
-            cur.copy(customMarkersMs = updated)
         }
     }
 
@@ -664,16 +819,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun exportSplit() {
         val state = _splitter.value
         val track = state.track ?: return
-        val ranges = state.computeRanges()
-        if (ranges.isEmpty()) return
+        val seg = state.splitSegment ?: return
         player.stop()
         viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Preparing audio splitter...")
+            _processing.value = ProcessingState.Running(0f, "Saving split clip...")
             runCatching {
                 AudioCodecEngine.splitAudio(
                     context = appContext,
                     track = track,
-                    rangesMs = ranges,
+                    rangesMs = listOf(seg.startMs to seg.endMs),
                     outputFormat = state.outputFormat,
                     bitrateBps = state.bitrate.bps,
                     outputPrefix = state.outputPrefix.ifBlank { "split_clip" }
@@ -682,9 +836,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }.onSuccess { outputs ->
                 _exports.value = repository.addExports(outputs)
+                val firstName = outputs.firstOrNull()?.fileName ?: "split clip"
                 _processing.value = ProcessingState.Success(
                     outputs = outputs,
-                    summary = "Exported ${outputs.size} split clips"
+                    summary = "Saved split clip: $firstName"
                 )
             }.onFailure { err ->
                 _processing.value = ProcessingState.Error(err.message ?: "Failed to split audio.")

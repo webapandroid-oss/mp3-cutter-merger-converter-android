@@ -433,6 +433,194 @@ object AudioCodecEngine {
         }
     }
 
+    suspend fun cutKeepingRanges(
+        context: Context,
+        track: AudioTrackInfo,
+        keepRangesMs: List<Pair<Long, Long>>,
+        outputFormat: OutputFormat,
+        bitrateBps: Int,
+        fadeInMs: Long,
+        fadeOutMs: Long,
+        volumeGain: Float,
+        outputBaseName: String,
+        onProgress: (Float, String) -> Unit
+    ): ExportedAudio = withContext(Dispatchers.IO) {
+        val validRanges = keepRangesMs
+            .map { (s, e) -> s.coerceIn(0L, track.durationMs) to e.coerceIn(0L, track.durationMs) }
+            .filter { (s, e) -> e - s >= 200L }
+            .sortedBy { it.first }
+        require(validRanges.isNotEmpty()) { "No remaining audio after cut." }
+
+        if (validRanges.size == 1) {
+            return@withContext cutAudio(
+                context = context,
+                track = track,
+                startMs = validRanges[0].first,
+                endMs = validRanges[0].second,
+                outputFormat = outputFormat,
+                bitrateBps = bitrateBps,
+                fadeInMs = fadeInMs,
+                fadeOutMs = fadeOutMs,
+                volumeGain = volumeGain,
+                outputBaseName = outputBaseName,
+                onProgress = onProgress
+            )
+        }
+
+        val totalKeptDurationMs = validRanges.sumOf { (s, e) -> e - s }
+        val cleanBase = sanitizeFileName(outputBaseName)
+
+        if (outputFormat == OutputFormat.MP3 && NativeAudioBridge.isCoreFfmpegReady) {
+            val srcExt = track.extension.ifBlank { "mp3" }
+            val tempIn = copyUriToTempFile(context, track.uri, "cut_src_${System.currentTimeMillis()}.$srcExt")
+            val partFiles = validRanges.indices.map { idx ->
+                File(context.cacheDir, "cut_keep_${idx}_${System.currentTimeMillis()}.mp3")
+            }
+            val tempOut = File(context.cacheDir, "cut_merged_${System.currentTimeMillis()}.mp3")
+            try {
+                onProgress(0.08f, "Cutting unwanted sections via FFmpeg...")
+                val splitRc = NativeAudioBridge.nativeSplitMp3(
+                    inputPath = tempIn.absolutePath,
+                    startMsList = validRanges.map { it.first }.toLongArray(),
+                    endMsList = validRanges.map { it.second }.toLongArray(),
+                    outputPaths = partFiles.map { it.absolutePath }.toTypedArray(),
+                    listener = NativeProgressListener { p, _ ->
+                        onProgress(0.08f + p * 0.45f, "Removing selected audio...")
+                    }
+                )
+                if (splitRc != 0) {
+                    val errMsg = NativeAudioBridge.nativeGetCoreLastError().ifBlank { "FFmpeg error $splitRc" }
+                    throw IllegalStateException(errMsg)
+                }
+                val mergeRc = NativeAudioBridge.nativeMergeMp3(
+                    inputPaths = partFiles.map { it.absolutePath }.toTypedArray(),
+                    outputPath = tempOut.absolutePath,
+                    crossfadeMs = 0L,
+                    bitrateKbps = (bitrateBps / 1000).coerceIn(32, 320),
+                    listener = NativeProgressListener { p, _ ->
+                        onProgress(0.55f + p * 0.40f, "Joining clean audio...")
+                    }
+                )
+                if (mergeRc != 0) {
+                    val errMsg = NativeAudioBridge.nativeGetCoreLastError().ifBlank { "FFmpeg merge error $mergeRc" }
+                    throw IllegalStateException(errMsg)
+                }
+                onProgress(0.97f, "Saving clean audio...")
+                return@withContext saveExportedFile(
+                    context = context,
+                    sourceFile = tempOut,
+                    fileName = "$cleanBase.mp3",
+                    mimeType = OutputFormat.MP3.mimeType,
+                    formatLabel = OutputFormat.MP3.displayName,
+                    durationMs = totalKeptDurationMs,
+                    operationType = OperationType.CUT
+                )
+            } finally {
+                tempIn.delete()
+                partFiles.forEach { it.delete() }
+                tempOut.delete()
+            }
+        }
+
+        val useLosslessMp3 = track.isMp3 &&
+            outputFormat == OutputFormat.MP3 &&
+            fadeInMs == 0L &&
+            fadeOutMs == 0L &&
+            abs(volumeGain - 1f) < 0.02f
+
+        if (useLosslessMp3) {
+            val tempIn = copyUriToTempFile(context, track.uri, "cut_src_${System.currentTimeMillis()}.mp3")
+            val tempOut = File(context.cacheDir, "cut_out_${System.currentTimeMillis()}.mp3")
+            try {
+                onProgress(0.1f, "Removing selected MP3 audio...")
+                val exportedMs = Mp3FrameEngine.cutOutMp3Lossless(tempIn, tempOut, validRanges) { p ->
+                    onProgress(0.1f + p * 0.85f, "Joining clean MP3 frames...")
+                }
+                onProgress(0.97f, "Saving clean audio...")
+                return@withContext saveExportedFile(
+                    context = context,
+                    sourceFile = tempOut,
+                    fileName = "$cleanBase.mp3",
+                    mimeType = OutputFormat.MP3.mimeType,
+                    formatLabel = OutputFormat.MP3.displayName,
+                    durationMs = if (exportedMs > 0L) exportedMs else totalKeptDurationMs,
+                    operationType = OperationType.CUT
+                )
+            } finally {
+                tempIn.delete()
+                tempOut.delete()
+            }
+        }
+
+        val targetFormat = if (outputFormat == OutputFormat.MP3) OutputFormat.M4A_AAC else outputFormat
+        val targetRate = track.sampleRate.coerceIn(22050, 48000)
+        val targetChannels = track.channelCount.coerceIn(1, 2)
+        val mergedPcm = File(context.cacheDir, "cut_merged_pcm_${System.currentTimeMillis()}.raw")
+        val tempOut = File(context.cacheDir, "cut_out_${System.currentTimeMillis()}.${targetFormat.extension}")
+        try {
+            validRanges.forEachIndexed { idx, (kStart, kEnd) ->
+                val partPcm = File(context.cacheDir, "cut_part_${idx}_${System.currentTimeMillis()}.raw")
+                try {
+                    val baseP = (idx.toFloat() / validRanges.size) * 0.55f
+                    onProgress(baseP, "Processing kept segment ${idx + 1}/${validRanges.size}...")
+                    decodeUriToPcmFile(
+                        context = context,
+                        uri = track.uri,
+                        startMs = kStart,
+                        endMs = kEnd,
+                        targetSampleRate = targetRate,
+                        targetChannels = targetChannels,
+                        outPcmFile = partPcm
+                    ) {}
+                    FileOutputStream(mergedPcm, true).use { out ->
+                        FileInputStream(partPcm).use { input -> input.copyTo(out) }
+                    }
+                } finally {
+                    partPcm.delete()
+                }
+            }
+
+            if (fadeInMs > 0L || fadeOutMs > 0L || abs(volumeGain - 1f) >= 0.02f) {
+                onProgress(0.58f, "Applying fade & volume...")
+                applyEffectsToPcmInPlace(
+                    pcmFile = mergedPcm,
+                    sampleRate = targetRate,
+                    channels = targetChannels,
+                    fadeInMs = fadeInMs,
+                    fadeOutMs = fadeOutMs,
+                    gain = volumeGain
+                )
+            }
+
+            onProgress(0.62f, "Encoding clean audio...")
+            encodePcmFile(
+                pcmFile = mergedPcm,
+                outFile = tempOut,
+                sampleRate = targetRate,
+                channels = targetChannels,
+                bitrateBps = bitrateBps,
+                format = targetFormat
+            ) { p ->
+                onProgress(0.62f + p * 0.34f, "Encoding ${targetFormat.displayName}...")
+            }
+
+            val exportedMs = (mergedPcm.length() * 1000L) / (2L * targetChannels * targetRate)
+            onProgress(0.97f, "Saving clean audio...")
+            return@withContext saveExportedFile(
+                context = context,
+                sourceFile = tempOut,
+                fileName = "$cleanBase.${targetFormat.extension}",
+                mimeType = targetFormat.mimeType,
+                formatLabel = targetFormat.displayName,
+                durationMs = if (exportedMs > 0L) exportedMs else totalKeptDurationMs,
+                operationType = OperationType.CUT
+            )
+        } finally {
+            mergedPcm.delete()
+            tempOut.delete()
+        }
+    }
+
     suspend fun mergeAudio(
         context: Context,
         tracks: List<AudioTrackInfo>,
@@ -608,7 +796,7 @@ object AudioCodecEngine {
                 }
                 tempOuts.forEachIndexed { idx, file ->
                     onProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
-                    val clipName = "${safePrefix}_part${idx + 1}.mp3"
+                    val clipName = if (rangesMs.size == 1) "${safePrefix}.mp3" else "${safePrefix}_part${idx + 1}.mp3"
                     exports += saveExportedFile(
                         context = context,
                         sourceFile = file,
@@ -638,7 +826,7 @@ object AudioCodecEngine {
                 }
                 tempOuts.forEachIndexed { idx, file ->
                     onProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
-                    val clipName = "${safePrefix}_part${idx + 1}.mp3"
+                    val clipName = if (rangesMs.size == 1) "${safePrefix}.mp3" else "${safePrefix}_part${idx + 1}.mp3"
                     val dur = durations[idx].takeIf { it > 0L } ?: (rangesMs[idx].second - rangesMs[idx].first)
                     exports += saveExportedFile(
                         context = context,
@@ -683,7 +871,11 @@ object AudioCodecEngine {
                     bitrateBps = bitrateBps,
                     format = targetFormat
                 ) {}
-                val clipName = "${safePrefix}_part${idx + 1}.${targetFormat.extension}"
+                val clipName = if (rangesMs.size == 1) {
+                    "${safePrefix}.${targetFormat.extension}"
+                } else {
+                    "${safePrefix}_part${idx + 1}.${targetFormat.extension}"
+                }
                 exports += saveExportedFile(
                     context = context,
                     sourceFile = partFile,
