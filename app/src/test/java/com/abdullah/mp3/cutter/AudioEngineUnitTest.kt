@@ -3,6 +3,7 @@ package com.abdullah.mp3.cutter
 import com.abdullah.mp3.cutter.audio.Mp3FrameEngine
 import com.abdullah.mp3.cutter.model.Mp3BitrateMode
 import com.abdullah.mp3.cutter.model.Mp3EncodingSpecs
+import com.abdullah.mp3.cutter.model.OutputFormat
 import com.abdullah.mp3.cutter.model.RecordedSplitSegment
 import com.abdullah.mp3.cutter.model.SampleRateOption
 import com.abdullah.mp3.cutter.model.SplitMode
@@ -148,5 +149,47 @@ class AudioEngineUnitTest {
         assertTrue(SampleRateOption.entries.any { it.hz == 8_000 })
         assertTrue(SampleRateOption.entries.any { it.hz == 22_050 })
         assertTrue(SampleRateOption.entries.any { it.hz == 48_000 })
+    }
+
+    @Test
+    fun `converterTargets include m4b m4c m4d amrnb amrwb flac ogg opus wma and valid bitrate specs`() {
+        val targets = OutputFormat.converterTargets()
+        val expected = listOf(
+            OutputFormat.MP3,
+            OutputFormat.M4A_AAC,
+            OutputFormat.M4B_AAC,
+            OutputFormat.M4C_AAC,
+            OutputFormat.M4D_AAC,
+            OutputFormat.FLAC,
+            OutputFormat.OGG_VORBIS,
+            OutputFormat.OGG_OPUS,
+            OutputFormat.OPUS,
+            OutputFormat.WMA,
+            OutputFormat.AMRNB,
+            OutputFormat.AMRWB,
+            OutputFormat.WAV_PCM,
+            OutputFormat.AC3,
+            OutputFormat.EAC3,
+            OutputFormat.MP2,
+            OutputFormat.ALAC,
+            OutputFormat.AIFF,
+            OutputFormat.WAVPACK,
+            OutputFormat.TTA,
+            OutputFormat.MKA,
+            OutputFormat.WEBM
+        )
+        expected.forEach { fmt ->
+            assertTrue("Missing converter target $fmt", fmt in targets)
+            if (fmt.supportsBitrate) {
+                assertTrue(
+                    "Default bitrate ${fmt.defaultBitrateKbps} out of range for $fmt",
+                    fmt.defaultBitrateKbps in fmt.bitrateRangeKbps
+                )
+            }
+        }
+        val inputExts = Mp3EncodingSpecs.supportedInputExtensions
+        listOf("M4B", "M4C", "M4D", "AMRNB", "AMRWB", "FLAC", "OGG", "OPUS", "WMA").forEach { ext ->
+            assertTrue("Missing input extension $ext", ext in inputExts)
+        }
     }
 }

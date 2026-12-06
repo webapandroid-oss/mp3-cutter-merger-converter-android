@@ -46,10 +46,27 @@ object AudioCodecEngine {
 
     fun isEncoderAvailable(format: OutputFormat): Boolean {
         if (Build.VERSION.SDK_INT < format.minApiLevel) return false
-        if (format == OutputFormat.WAV_PCM || format == OutputFormat.MP3) return true
+        if (format == OutputFormat.AMRNB || format == OutputFormat.AMRWB) {
+            return hasMediaCodecEncoder(format.codecMime)
+        }
+        if (NativeAudioBridge.isConverterFfmpegReady) return true
+        return when (format) {
+            OutputFormat.WAV_PCM,
+            OutputFormat.MP3 -> true
+            OutputFormat.M4A_AAC,
+            OutputFormat.M4B_AAC,
+            OutputFormat.M4C_AAC,
+            OutputFormat.M4D_AAC,
+            OutputFormat.MP4_AAC -> hasMediaCodecEncoder(format.codecMime)
+            OutputFormat.OGG_OPUS -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMediaCodecEncoder(format.codecMime)
+            else -> false
+        }
+    }
+
+    private fun hasMediaCodecEncoder(mime: String): Boolean {
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         return codecs.any { info ->
-            info.isEncoder && info.supportedTypes.any { it.equals(format.codecMime, ignoreCase = true) }
+            info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
         }
     }
 
@@ -907,26 +924,103 @@ object AudioCodecEngine {
     ): ExportedAudio = withContext(Dispatchers.IO) {
         val tempOut = File(context.cacheDir, "conv_out_${System.currentTimeMillis()}.${targetFormat.extension}")
 
-        if (targetFormat == OutputFormat.MP3) {
-            if (!NativeAudioBridge.isConverterFfmpegReady) {
-                throw IllegalStateException(
-                    "Native libabrconverter.so (FFmpeg 6.1.0 + LAME) is not loaded in this debug build. Build via GitHub NDK workflow for native MP3 conversion, or select M4A / WAV / OGG."
-                )
+        if (targetFormat == OutputFormat.AMRNB || targetFormat == OutputFormat.AMRWB) {
+            val isWideband = targetFormat == OutputFormat.AMRWB
+            val amrRate = if (isWideband) 16_000 else 8_000
+            val amrBitrateBps = snapAmrBitrateBps(bitrateBps, isWideband)
+            val srcExt = track.extension.ifBlank { "bin" }
+            val pcmFile = File(context.cacheDir, "conv_amr_pcm_${System.currentTimeMillis()}.raw")
+            val tempIn = if (NativeAudioBridge.isConverterFfmpegReady) {
+                copyUriToTempFile(context, track.uri, "conv_in_${System.currentTimeMillis()}.$srcExt")
+            } else {
+                null
             }
+            try {
+                onProgress(0.05f, "Decoding ${srcExt.uppercase()} for ${targetFormat.displayName}...")
+                val durationMs: Long
+                if (tempIn != null && NativeAudioBridge.isConverterFfmpegReady) {
+                    val decRc = NativeAudioBridge.nativeDecodeToPcmFile(
+                        inputPath = tempIn.absolutePath,
+                        outputPcmPath = pcmFile.absolutePath,
+                        targetSampleRateHz = amrRate,
+                        targetChannels = 1,
+                        listener = NativeProgressListener { p, stage ->
+                            onProgress(0.05f + p * 0.45f, stage.ifBlank { "Decoding audio..." })
+                        }
+                    )
+                    if (decRc != 0) {
+                        val errMsg = NativeAudioBridge.nativeGetConverterLastError().ifBlank { "Decoder error $decRc" }
+                        throw IllegalStateException(errMsg)
+                    }
+                    val pcmDurationMs = (pcmFile.length() * 1000L) / (2L * amrRate)
+                    durationMs = if (pcmDurationMs > 0L) pcmDurationMs else track.durationMs
+                } else {
+                    val decoded = decodeUriToPcmFile(
+                        context = context,
+                        uri = track.uri,
+                        startMs = 0L,
+                        endMs = Long.MAX_VALUE,
+                        targetSampleRate = amrRate,
+                        targetChannels = 1,
+                        outPcmFile = pcmFile
+                    ) { p ->
+                        onProgress(0.05f + p * 0.45f, "Decoding audio...")
+                    }
+                    durationMs = decoded.durationMs
+                }
+
+                onProgress(0.55f, "Encoding ${targetFormat.displayName}...")
+                encodePcmToAmrFile(
+                    pcmFile = pcmFile,
+                    outFile = tempOut,
+                    sampleRate = amrRate,
+                    bitrateBps = amrBitrateBps,
+                    isWideband = isWideband
+                ) { p ->
+                    onProgress(0.55f + p * 0.40f, "Encoding ${targetFormat.displayName}...")
+                }
+
+                val amrKbpsLabel = String.format(java.util.Locale.US, "%.1f", amrBitrateBps / 1000.0)
+                onProgress(0.97f, "Saving ${targetFormat.displayName} file...")
+                return@withContext saveExportedFile(
+                    context = context,
+                    sourceFile = tempOut,
+                    fileName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension,
+                    mimeType = targetFormat.mimeType,
+                    formatLabel = "${targetFormat.displayName} ${amrKbpsLabel}k",
+                    durationMs = durationMs,
+                    operationType = OperationType.CONVERT
+                )
+            } finally {
+                tempIn?.delete()
+                pcmFile.delete()
+                tempOut.delete()
+            }
+        }
+
+        if (NativeAudioBridge.isConverterFfmpegReady) {
             val srcExt = track.extension.ifBlank { "bin" }
             val tempIn = copyUriToTempFile(context, track.uri, "conv_in_${System.currentTimeMillis()}.$srcExt")
             try {
-                onProgress(0.05f, "Transcoding ${srcExt.uppercase()} to MP3 (${bitrateMode.label})...")
-                val rc = NativeAudioBridge.nativeConvertToMp3(
+                val targetKbps = (bitrateBps / 1000).coerceIn(targetFormat.bitrateRangeKbps)
+                val stageTitle = if (targetFormat == OutputFormat.MP3) {
+                    "Transcoding ${srcExt.uppercase()} to MP3 (${bitrateMode.label})..."
+                } else {
+                    "Transcoding ${srcExt.uppercase()} to ${targetFormat.displayName}..."
+                }
+                onProgress(0.05f, stageTitle)
+                val rc = NativeAudioBridge.nativeConvertAudio(
                     inputPath = tempIn.absolutePath,
                     outputPath = tempOut.absolutePath,
+                    muxerName = targetFormat.ffmpegMuxerName,
+                    codecName = targetFormat.ffmpegCodecName,
                     bitrateMode = bitrateMode.nativeCode,
-                    bitrateKbps = (bitrateBps / 1000).coerceIn(8, 320),
+                    bitrateKbps = targetKbps,
                     vbrQuality = vbrQuality.level,
                     sampleRateHz = sampleRateHz,
                     channels = track.channelCount.coerceIn(1, 2),
                     listener = NativeProgressListener { p, stage ->
-                        onProgress(0.05f + p * 0.90f, stage.ifBlank { "Converting to MP3..." })
+                        onProgress(0.05f + p * 0.90f, stage.ifBlank { "Converting to ${targetFormat.displayName}..." })
                     }
                 )
                 if (rc != 0) {
@@ -934,26 +1028,59 @@ object AudioCodecEngine {
                     throw IllegalStateException(errMsg)
                 }
 
-                val modeLabel = when (bitrateMode) {
-                    Mp3BitrateMode.VBR -> "MP3 V${vbrQuality.level}"
-                    Mp3BitrateMode.ABR -> "MP3 ABR ${bitrateBps / 1000}k"
-                    Mp3BitrateMode.CBR -> "MP3 CBR ${bitrateBps / 1000}k"
+                val formatLabel = when {
+                    targetFormat == OutputFormat.MP3 -> when (bitrateMode) {
+                        Mp3BitrateMode.VBR -> "MP3 V${vbrQuality.level}"
+                        Mp3BitrateMode.ABR -> "MP3 ABR ${targetKbps}k"
+                        Mp3BitrateMode.CBR -> "MP3 CBR ${targetKbps}k"
+                    }
+                    targetFormat.supportsBitrate -> "${targetFormat.displayName} ${targetKbps}k"
+                    else -> targetFormat.displayName
                 }
 
-                onProgress(0.97f, "Saving converted MP3...")
+                val durationMs = if (track.durationMs > 0L) {
+                    track.durationMs
+                } else {
+                    NativeAudioBridge.nativeProbeAudioInfo(tempOut.absolutePath)?.firstOrNull()?.takeIf { it > 0L } ?: 0L
+                }
+
+                onProgress(0.97f, "Saving converted ${targetFormat.displayName}...")
                 return@withContext saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
-                    fileName = sanitizeFileName(outputBaseName) + ".mp3",
-                    mimeType = OutputFormat.MP3.mimeType,
-                    formatLabel = modeLabel,
-                    durationMs = track.durationMs,
+                    fileName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension,
+                    mimeType = targetFormat.mimeType,
+                    formatLabel = formatLabel,
+                    durationMs = durationMs,
                     operationType = OperationType.CONVERT
                 )
             } finally {
                 tempIn.delete()
                 tempOut.delete()
             }
+        }
+
+        if (targetFormat == OutputFormat.MP3) {
+            tempOut.delete()
+            throw IllegalStateException(
+                "Native libabrconverter.so (FFmpeg 6.1.0 + LAME) is not loaded in this debug build. Build via GitHub NDK workflow for native MP3 conversion, or select M4A / WAV / OGG."
+            )
+        }
+
+        if (targetFormat !in setOf(
+                OutputFormat.WAV_PCM,
+                OutputFormat.M4A_AAC,
+                OutputFormat.M4B_AAC,
+                OutputFormat.M4C_AAC,
+                OutputFormat.M4D_AAC,
+                OutputFormat.MP4_AAC,
+                OutputFormat.OGG_OPUS
+            )
+        ) {
+            tempOut.delete()
+            throw IllegalStateException(
+                "${targetFormat.displayName} encoding requires native libabrconverter.so (FFmpeg 6.1.0)."
+            )
         }
 
         val resolvedSampleRate = if (sampleRateHz > 0) sampleRateHz else track.sampleRate.coerceIn(8000, 48000)
@@ -998,6 +1125,96 @@ object AudioCodecEngine {
             pcmFile.delete()
             tempOut.delete()
         }
+    }
+
+    private fun snapAmrBitrateBps(bitrateBps: Int, isWideband: Boolean): Int {
+        val valid = if (isWideband) {
+            intArrayOf(6600, 8850, 12650, 14250, 15850, 18250, 19850, 23050, 23850)
+        } else {
+            intArrayOf(4750, 5150, 5900, 6700, 7400, 7950, 10200, 12200)
+        }
+        return valid.minByOrNull { abs(it - bitrateBps) } ?: valid.last()
+    }
+
+    private fun encodePcmToAmrFile(
+        pcmFile: File,
+        outFile: File,
+        sampleRate: Int,
+        bitrateBps: Int,
+        isWideband: Boolean,
+        onProgress: (Float) -> Unit
+    ) {
+        val mime = if (isWideband) MediaFormat.MIMETYPE_AUDIO_AMR_WB else MediaFormat.MIMETYPE_AUDIO_AMR_NB
+        val magicHeader = if (isWideband) "#!AMR-WB\n" else "#!AMR\n"
+        var codec: MediaCodec? = null
+        try {
+            val mediaFormat = MediaFormat.createAudioFormat(mime, sampleRate, 1).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4096)
+            }
+            codec = MediaCodec.createEncoderByType(mime)
+            codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+
+            val totalBytes = max(1L, pcmFile.length())
+            var bytesRead = 0L
+            var ptsUs = 0L
+            var inputDone = false
+            var outputDone = false
+            val bufferInfo = MediaCodec.BufferInfo()
+            val frameSamples = if (isWideband) 320 else 160
+            val chunk = ByteArray(frameSamples * 2)
+
+            BufferedInputStream(FileInputStream(pcmFile)).use { bis ->
+                BufferedOutputStream(FileOutputStream(outFile)).use { bos ->
+                    bos.write(magicHeader.toByteArray(Charsets.US_ASCII))
+                    while (!outputDone) {
+                        if (!inputDone) {
+                            val inIdx = codec.dequeueInputBuffer(TIMEOUT_US)
+                            if (inIdx >= 0) {
+                                val inBuf = codec.getInputBuffer(inIdx)!!
+                                inBuf.clear()
+                                val maxRead = min(chunk.size, inBuf.remaining())
+                                val read = bis.read(chunk, 0, maxRead)
+                                if (read <= 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    inBuf.put(chunk, 0, read)
+                                    codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                                    val frames = read / 2
+                                    ptsUs += (frames * 1_000_000L) / sampleRate
+                                    bytesRead += read
+                                    onProgress((bytesRead.toFloat() / totalBytes).coerceIn(0f, 0.99f))
+                                }
+                            }
+                        }
+
+                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+                        if (outIdx >= 0) {
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null &&
+                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                                bufferInfo.size > 0
+                            ) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                val encoded = ByteArray(bufferInfo.size)
+                                outBuf.get(encoded)
+                                bos.write(encoded)
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputDone = true
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { codec?.stop(); codec?.release() }
+        }
+        onProgress(1f)
     }
 
     private data class DecodedPcmInfo(
@@ -1364,7 +1581,11 @@ object AudioCodecEngine {
         }
 
         val muxerFormat = when (format) {
-            OutputFormat.M4A_AAC -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            OutputFormat.M4A_AAC,
+            OutputFormat.M4B_AAC,
+            OutputFormat.M4C_AAC,
+            OutputFormat.M4D_AAC,
+            OutputFormat.MP4_AAC -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             OutputFormat.OGG_OPUS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG
@@ -1389,7 +1610,7 @@ object AudioCodecEngine {
         try {
             val mediaFormat = MediaFormat.createAudioFormat(format.codecMime, encoderRate, channels).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                if (format == OutputFormat.M4A_AAC) {
+                if (format.codecMime == "audio/mp4a-latm") {
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 }
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
@@ -1607,29 +1828,54 @@ object AudioCodecEngine {
 
     private fun guessMimeFromName(name: String): String =
         when (name.substringAfterLast('.', "").lowercase()) {
-            "mp3" -> "audio/mpeg"
-            "m4a", "aac", "alac" -> "audio/mp4"
-            "wav", "wv" -> "audio/wav"
-            "ogg", "opus" -> "audio/ogg"
+            "mp3", "mp2", "mp1" -> "audio/mpeg"
+            "m4a", "m4b", "m4c", "m4d", "m4r", "m4p", "mp4", "alac" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "wav", "w64" -> "audio/wav"
+            "wv" -> "audio/x-wavpack"
+            "ogg", "oga" -> "audio/ogg"
+            "opus" -> "audio/opus"
             "flac" -> "audio/flac"
-            "wma" -> "audio/x-ms-wma"
-            "amr" -> "audio/amr"
-            "3gp" -> "audio/3gpp"
-            "aiff" -> "audio/aiff"
+            "wma", "asf" -> "audio/x-ms-wma"
+            "amr", "amrnb" -> "audio/amr"
+            "awb", "amrwb" -> "audio/amr-wb"
+            "3gp", "3g2", "3ga" -> "audio/3gpp"
+            "aiff", "aif", "aifc" -> "audio/aiff"
+            "au", "snd" -> "audio/basic"
+            "caf" -> "audio/x-caf"
+            "ac3" -> "audio/ac3"
+            "eac3" -> "audio/eac3"
+            "tta" -> "audio/x-tta"
+            "mka" -> "audio/x-matroska"
+            "webm" -> "audio/webm"
+            "ape", "tak", "mpc", "shn", "dsf", "dff", "mov" -> "audio/*"
             else -> "audio/*"
         }
 
     private fun mimeToExtension(mime: String): String =
         when {
+            mime.contains("mpeg-L2") -> "mp2"
             mime.contains("mpeg") -> "mp3"
-            mime.contains("mp4") || mime.contains("aac") -> "m4a"
+            mime.contains("aac") -> "aac"
+            mime.contains("mp4") -> "m4a"
+            mime.contains("w64") -> "w64"
+            mime.contains("wavpack") -> "wv"
             mime.contains("wav") || mime.contains("wave") -> "wav"
             mime.contains("opus") -> "opus"
             mime.contains("ogg") -> "ogg"
             mime.contains("flac") -> "flac"
             mime.contains("wma") -> "wma"
+            mime.contains("amr-wb") -> "awb"
             mime.contains("amr") -> "amr"
-            mime.contains("wavpack") -> "wv"
+            mime.contains("3gpp") -> "3gp"
+            mime.contains("aiff") -> "aiff"
+            mime.contains("basic") -> "au"
+            mime.contains("caf") -> "caf"
+            mime.contains("eac3") -> "eac3"
+            mime.contains("ac3") -> "ac3"
+            mime.contains("tta") -> "tta"
+            mime.contains("matroska") -> "mka"
+            mime.contains("webm") -> "webm"
             else -> "m4a"
         }
 }

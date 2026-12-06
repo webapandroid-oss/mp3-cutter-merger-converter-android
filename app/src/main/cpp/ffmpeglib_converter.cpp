@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -126,18 +127,23 @@ struct FrameGuard {
     }
 };
 
-int snapToMp3SampleRate(int sr) {
-    static const int kRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
-    int best = 44100;
-    int bestDiff = std::abs(sr - best);
-    for (int r : kRates) {
-        int d = std::abs(sr - r);
+int snapToList(int value, const int* list, size_t count) {
+    if (count == 0) return value;
+    int best = list[0];
+    int bestDiff = std::abs(value - best);
+    for (size_t i = 1; i < count; ++i) {
+        int d = std::abs(value - list[i]);
         if (d < bestDiff) {
             bestDiff = d;
-            best = r;
+            best = list[i];
         }
     }
     return best;
+}
+
+int snapToMp3SampleRate(int sr) {
+    static const int kRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+    return snapToList(sr, kRates, sizeof(kRates) / sizeof(int));
 }
 
 int snapCbrBitrateForSampleRate(int kbps, int sampleRate) {
@@ -147,17 +153,7 @@ int snapCbrBitrateForSampleRate(int kbps, int sampleRate) {
     const size_t count = (sampleRate >= 32000)
         ? (sizeof(kMpeg1Rates) / sizeof(int))
         : (sizeof(kMpeg2Rates) / sizeof(int));
-
-    int best = table[0];
-    int bestDiff = std::abs(kbps - best);
-    for (size_t i = 1; i < count; ++i) {
-        int d = std::abs(kbps - table[i]);
-        if (d < bestDiff) {
-            bestDiff = d;
-            best = table[i];
-        }
-    }
-    return best;
+    return snapToList(kbps, table, count);
 }
 
 int clampAbrBitrateForSampleRate(int kbps, int sampleRate) {
@@ -165,6 +161,511 @@ int clampAbrBitrateForSampleRate(int kbps, int sampleRate) {
         return std::max(32, std::min(320, kbps));
     }
     return std::max(8, std::min(160, kbps));
+}
+
+int snapSampleRateForCodec(const std::string& codecName, const AVCodec* encoder, int desiredSr, int bitrateKbps) {
+    if (codecName == "opus") {
+        return 48000;
+    }
+    if (codecName == "vorbis") {
+        static const int kVorbisRates[] = {44100, 48000};
+        return snapToList(desiredSr, kVorbisRates, 2);
+    }
+    if (codecName == "wmav2" || codecName == "wmav1") {
+        static const int kWmaRates[] = {8000, 11025, 16000, 22050, 32000, 44100, 48000};
+        return snapToList(desiredSr, kWmaRates, sizeof(kWmaRates) / sizeof(int));
+    }
+    if (codecName == "ac3" || codecName == "ac3_fixed" || codecName == "eac3") {
+        static const int kAc3Rates[] = {32000, 44100, 48000};
+        return snapToList(desiredSr, kAc3Rates, 3);
+    }
+    if (codecName == "mp2" || codecName == "mp2fixed") {
+        if (bitrateKbps > 160) {
+            static const int kMp2HighRates[] = {32000, 44100, 48000};
+            return snapToList(desiredSr, kMp2HighRates, 3);
+        }
+        static const int kMp2Rates[] = {16000, 22050, 24000, 32000, 44100, 48000};
+        return snapToList(desiredSr, kMp2Rates, sizeof(kMp2Rates) / sizeof(int));
+    }
+    if (codecName == "aac") {
+        static const int kAacRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+        return snapToList(desiredSr, kAacRates, sizeof(kAacRates) / sizeof(int));
+    }
+    if (encoder && encoder->supported_samplerates) {
+        int best = encoder->supported_samplerates[0];
+        if (best > 0) {
+            int bestDiff = std::abs(desiredSr - best);
+            for (const int* p = encoder->supported_samplerates; *p > 0; ++p) {
+                int d = std::abs(desiredSr - *p);
+                if (d < bestDiff) {
+                    bestDiff = d;
+                    best = *p;
+                }
+            }
+            return best;
+        }
+    }
+    return std::max(8000, std::min(192000, desiredSr));
+}
+
+enum AVSampleFormat pickEncoderSampleFormat(const AVCodec* encoder) {
+    if (!encoder || !encoder->sample_fmts) return AV_SAMPLE_FMT_FLTP;
+    static const enum AVSampleFormat kPreferred[] = {
+        AV_SAMPLE_FMT_FLTP,
+        AV_SAMPLE_FMT_S16P,
+        AV_SAMPLE_FMT_S16,
+        AV_SAMPLE_FMT_FLT,
+        AV_SAMPLE_FMT_S32P,
+        AV_SAMPLE_FMT_S32
+    };
+    for (enum AVSampleFormat pref : kPreferred) {
+        for (const enum AVSampleFormat* p = encoder->sample_fmts; *p != AV_SAMPLE_FMT_NONE; ++p) {
+            if (*p == pref) return pref;
+        }
+    }
+    return encoder->sample_fmts[0];
+}
+
+bool isLosslessOrPcmCodec(const std::string& codecName) {
+    return codecName == "flac" ||
+           codecName == "alac" ||
+           codecName == "wavpack" ||
+           codecName == "tta" ||
+           codecName.rfind("pcm_", 0) == 0;
+}
+
+int convertAudioInternal(
+    JNIEnv* env,
+    const std::string& inputPath,
+    const std::string& outputPath,
+    const std::string& muxerNameReq,
+    const std::string& codecNameReq,
+    int bitrateMode,
+    int bitrateKbps,
+    int vbrQuality,
+    int sampleRateHz,
+    int channels,
+    jobject listener
+) {
+    g_conv_last_error.clear();
+    reportProgress(env, listener, 0.03f, "Opening audio source (FFmpeg 6.1.0)...");
+
+    FormatInputGuard inGuard;
+    int ret = avformat_open_input(&inGuard.ctx, inputPath.c_str(), nullptr, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to open input audio: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    ret = avformat_find_stream_info(inGuard.ctx, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to read stream metadata: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    int audioIdx = av_find_best_stream(inGuard.ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (audioIdx < 0) {
+        setConvError("No audio stream found in source file.");
+        return AVERROR_STREAM_NOT_FOUND;
+    }
+
+    AVStream* inStream = inGuard.ctx->streams[audioIdx];
+    const AVCodec* decoder = avcodec_find_decoder(inStream->codecpar->codec_id);
+    if (!decoder) {
+        setConvError("No decoder available for input codec.");
+        return AVERROR_DECODER_NOT_FOUND;
+    }
+
+    CodecContextGuard decGuard;
+    decGuard.ctx = avcodec_alloc_context3(decoder);
+    if (!decGuard.ctx) return AVERROR(ENOMEM);
+
+    ret = avcodec_parameters_to_context(decGuard.ctx, inStream->codecpar);
+    if (ret < 0) {
+        setConvError("Failed to copy decoder parameters: " + ffmpegErrStr(ret));
+        return ret;
+    }
+    decGuard.ctx->pkt_timebase = inStream->time_base;
+
+    ret = avcodec_open2(decGuard.ctx, decoder, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to open source decoder: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    std::string activeCodec = codecNameReq.empty() ? "libmp3lame" : codecNameReq;
+    std::string activeMuxer = muxerNameReq.empty() ? "mp3" : muxerNameReq;
+    const bool isMp3Target = (activeCodec == "libmp3lame" || activeMuxer == "mp3");
+
+    const AVCodec* encoder = avcodec_find_encoder_by_name(activeCodec.c_str());
+    if (!encoder && isMp3Target) {
+        encoder = avcodec_find_encoder(AV_CODEC_ID_MP3);
+    } else if (!encoder && activeCodec == "mp2") {
+        encoder = avcodec_find_encoder_by_name("mp2fixed");
+        if (encoder) activeCodec = "mp2fixed";
+    } else if (!encoder && activeCodec == "ac3") {
+        encoder = avcodec_find_encoder_by_name("ac3_fixed");
+        if (encoder) activeCodec = "ac3_fixed";
+    } else if (!encoder && activeCodec == "vorbis" && activeMuxer == "ogg") {
+        encoder = avcodec_find_encoder_by_name("opus");
+        if (encoder) activeCodec = "opus";
+    }
+
+    if (!encoder) {
+        setConvError("Encoder '" + activeCodec + "' not found in FFmpeg 6.1.0 build.");
+        return AVERROR_ENCODER_NOT_FOUND;
+    }
+
+    int srcSr = decGuard.ctx->sample_rate > 0 ? decGuard.ctx->sample_rate : 44100;
+    int desiredSr = (sampleRateHz > 0) ? sampleRateHz : srcSr;
+    int targetSr = isMp3Target
+        ? snapToMp3SampleRate(desiredSr)
+        : snapSampleRateForCodec(activeCodec, encoder, desiredSr, bitrateKbps);
+
+    if (isMp3Target && sampleRateHz == 0 && bitrateMode != BITRATE_MODE_VBR) {
+        if (bitrateKbps > 0 && bitrateKbps < 32 && targetSr >= 32000) {
+            targetSr = 24000;
+        } else if (bitrateKbps > 160 && targetSr < 32000) {
+            targetSr = 44100;
+        }
+    }
+
+    int srcCh = decGuard.ctx->ch_layout.nb_channels > 0 ? decGuard.ctx->ch_layout.nb_channels : 2;
+    int targetCh = (channels == 1 || channels == 2) ? channels : std::max(1, std::min(2, srcCh));
+
+    FormatOutputGuard outGuard;
+    ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, activeMuxer.c_str(), outputPath.c_str());
+    if ((ret < 0 || !outGuard.ctx) && activeMuxer == "ipod") {
+        ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, "mp4", outputPath.c_str());
+    } else if ((ret < 0 || !outGuard.ctx) && activeMuxer == "opus") {
+        ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, "ogg", outputPath.c_str());
+    } else if ((ret < 0 || !outGuard.ctx) && activeMuxer == "3gp") {
+        ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, nullptr, outputPath.c_str());
+    }
+    if (ret < 0 || !outGuard.ctx) {
+        setConvError("Failed to create output container (" + activeMuxer + "): " + ffmpegErrStr(ret));
+        return ret < 0 ? ret : AVERROR_UNKNOWN;
+    }
+
+    av_dict_copy(&outGuard.ctx->metadata, inGuard.ctx->metadata, 0);
+
+    AVStream* outStream = avformat_new_stream(outGuard.ctx, nullptr);
+    if (!outStream) return AVERROR(ENOMEM);
+
+    CodecContextGuard encGuard;
+    auto configureEncoder = [&](const AVCodec* targetEnc, const std::string& encName, int sr) -> int {
+        if (encGuard.ctx) avcodec_free_context(&encGuard.ctx);
+        encGuard.ctx = avcodec_alloc_context3(targetEnc);
+        if (!encGuard.ctx) return AVERROR(ENOMEM);
+
+        encGuard.ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+        encGuard.ctx->sample_rate = sr;
+        av_channel_layout_default(&encGuard.ctx->ch_layout, targetCh);
+        encGuard.ctx->time_base = AVRational{1, sr};
+        encGuard.ctx->sample_fmt = pickEncoderSampleFormat(targetEnc);
+
+        if (encName == "libmp3lame" || targetEnc->id == AV_CODEC_ID_MP3) {
+            if (bitrateMode == BITRATE_MODE_VBR) {
+                int clampedQ = std::max(0, std::min(9, vbrQuality));
+                encGuard.ctx->flags |= AV_CODEC_FLAG_QSCALE;
+                encGuard.ctx->global_quality = FF_QP2LAMBDA * clampedQ;
+                av_opt_set_int(encGuard.ctx->priv_data, "abr", 0, 0);
+            } else if (bitrateMode == BITRATE_MODE_ABR) {
+                int clampedAbr = clampAbrBitrateForSampleRate(bitrateKbps > 0 ? bitrateKbps : 192, sr);
+                encGuard.ctx->bit_rate = static_cast<int64_t>(clampedAbr) * 1000LL;
+                av_opt_set_int(encGuard.ctx->priv_data, "abr", 1, 0);
+            } else {
+                int snappedCbr = snapCbrBitrateForSampleRate(bitrateKbps > 0 ? bitrateKbps : 192, sr);
+                encGuard.ctx->bit_rate = static_cast<int64_t>(snappedCbr) * 1000LL;
+                av_opt_set_int(encGuard.ctx->priv_data, "abr", 0, 0);
+            }
+        } else if (!isLosslessOrPcmCodec(encName)) {
+            int effKbps = bitrateKbps > 0 ? bitrateKbps : 192;
+            if (encName == "aac") {
+                effKbps = (activeMuxer == "3gp")
+                    ? std::max(16, std::min(320, effKbps))
+                    : std::max(32, std::min(512, effKbps));
+            } else if (encName == "opus") {
+                int maxOpus = (targetCh == 1) ? 256 : 510;
+                effKbps = std::max(16, std::min(maxOpus, effKbps));
+            } else if (encName == "vorbis") {
+                effKbps = std::max(48, std::min(320, effKbps));
+            } else if (encName == "wmav2" || encName == "wmav1") {
+                int maxWma = (sr <= 22050) ? 192 : 320;
+                effKbps = std::max(32, std::min(maxWma, effKbps));
+            } else if (encName == "mp2" || encName == "mp2fixed") {
+                if (sr >= 32000) {
+                    static const int kMp2Mpeg1[] = {32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384};
+                    effKbps = snapToList(effKbps, kMp2Mpeg1, sizeof(kMp2Mpeg1) / sizeof(int));
+                } else {
+                    static const int kMp2Mpeg2[] = {8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
+                    effKbps = snapToList(effKbps, kMp2Mpeg2, sizeof(kMp2Mpeg2) / sizeof(int));
+                }
+            } else if (encName == "ac3" || encName == "ac3_fixed") {
+                static const int kAc3Rates[] = {96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640};
+                effKbps = snapToList(effKbps, kAc3Rates, sizeof(kAc3Rates) / sizeof(int));
+            } else if (encName == "eac3") {
+                effKbps = std::max(96, std::min(640, effKbps));
+            }
+            encGuard.ctx->bit_rate = static_cast<int64_t>(effKbps) * 1000LL;
+        }
+
+        if (outGuard.ctx->oformat->flags & AVFMT_GLOBALHEADER) {
+            encGuard.ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+        return avcodec_open2(encGuard.ctx, targetEnc, nullptr);
+    };
+
+    ret = configureEncoder(encoder, activeCodec, targetSr);
+    if (ret < 0 && activeCodec == "vorbis" && activeMuxer == "ogg") {
+        const AVCodec* opusEnc = avcodec_find_encoder_by_name("opus");
+        if (opusEnc) {
+            LOGI("Native vorbis open failed (%s); falling back to opus in ogg", ffmpegErrStr(ret).c_str());
+            activeCodec = "opus";
+            encoder = opusEnc;
+            targetSr = 48000;
+            ret = configureEncoder(encoder, activeCodec, targetSr);
+        }
+    }
+    if (ret < 0) {
+        setConvError("Failed to open " + activeCodec + " encoder: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    ret = avcodec_parameters_from_context(outStream->codecpar, encGuard.ctx);
+    if (ret < 0) {
+        setConvError("Failed to copy encoder parameters: " + ffmpegErrStr(ret));
+        return ret;
+    }
+    outStream->time_base = encGuard.ctx->time_base;
+
+    if (!(outGuard.ctx->oformat->flags & AVFMT_NOFILE)) {
+        ret = avio_open(&outGuard.ctx->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
+        if (ret < 0) {
+            setConvError("Failed to open output file path: " + ffmpegErrStr(ret));
+            return ret;
+        }
+    }
+
+    ret = avformat_write_header(outGuard.ctx, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to write container header (" + activeMuxer + "): " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    AVChannelLayout inLayout{};
+    if (decGuard.ctx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&inLayout, &decGuard.ctx->ch_layout);
+    } else {
+        av_channel_layout_default(&inLayout, srcCh);
+    }
+
+    SwrGuard swrGuard;
+    ret = swr_alloc_set_opts2(
+        &swrGuard.ctx,
+        &encGuard.ctx->ch_layout,
+        encGuard.ctx->sample_fmt,
+        targetSr,
+        &inLayout,
+        decGuard.ctx->sample_fmt,
+        srcSr,
+        0,
+        nullptr
+    );
+    av_channel_layout_uninit(&inLayout);
+    if (ret < 0 || !swrGuard.ctx || swr_init(swrGuard.ctx) < 0) {
+        setConvError("Failed to initialize audio resampler.");
+        return ret < 0 ? ret : AVERROR_UNKNOWN;
+    }
+
+    const int codecFrameSize = encGuard.ctx->frame_size;
+    const int frameSize = (codecFrameSize > 0) ? codecFrameSize : 1024;
+    const bool supportsSmallLastFrame = (codecFrameSize <= 0) ||
+        ((encoder->capabilities & AV_CODEC_CAP_SMALL_LAST_FRAME) != 0);
+
+    FifoGuard fifoGuard;
+    fifoGuard.fifo = av_audio_fifo_alloc(encGuard.ctx->sample_fmt, targetCh, frameSize * 8);
+    if (!fifoGuard.fifo) return AVERROR(ENOMEM);
+
+    int64_t totalDurationUs = 0;
+    if (inStream->duration != AV_NOPTS_VALUE && inStream->time_base.den > 0) {
+        totalDurationUs = av_rescale_q(inStream->duration, inStream->time_base, AVRational{1, AV_TIME_BASE});
+    } else if (inGuard.ctx->duration != AV_NOPTS_VALUE) {
+        totalDurationUs = inGuard.ctx->duration;
+    }
+
+    PacketGuard inPkt;
+    PacketGuard outPkt;
+    FrameGuard decFrame;
+    FrameGuard resampFrame;
+    int64_t nextPts = 0;
+    int progressCounter = 0;
+
+    auto drainFifoAndEncode = [&](bool flushAll) -> int {
+        while (av_audio_fifo_size(fifoGuard.fifo) >= frameSize ||
+               (flushAll && av_audio_fifo_size(fifoGuard.fifo) > 0)) {
+            int avail = av_audio_fifo_size(fifoGuard.fifo);
+            int curFrames = std::min(frameSize, avail);
+            int allocFrames = (!supportsSmallLastFrame && curFrames < frameSize) ? frameSize : curFrames;
+
+            FrameGuard encFrame;
+            encFrame.frame->nb_samples = allocFrames;
+            av_channel_layout_copy(&encFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
+            encFrame.frame->format = encGuard.ctx->sample_fmt;
+            encFrame.frame->sample_rate = targetSr;
+            int gRet = av_frame_get_buffer(encFrame.frame, 0);
+            if (gRet < 0) return gRet;
+
+            if (allocFrames > curFrames) {
+                av_samples_set_silence(
+                    encFrame.frame->data,
+                    0,
+                    allocFrames,
+                    targetCh,
+                    encGuard.ctx->sample_fmt
+                );
+            }
+
+            int read = av_audio_fifo_read(
+                fifoGuard.fifo,
+                reinterpret_cast<void**>(encFrame.frame->data),
+                curFrames
+            );
+            if (read < curFrames && allocFrames == curFrames) {
+                encFrame.frame->nb_samples = read;
+            }
+            encFrame.frame->pts = nextPts;
+            nextPts += encFrame.frame->nb_samples;
+
+            int sRet = avcodec_send_frame(encGuard.ctx, encFrame.frame);
+            if (sRet < 0) {
+                setConvError("Encoder error (" + activeCodec + "): " + ffmpegErrStr(sRet));
+                return sRet;
+            }
+
+            while (true) {
+                int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
+                if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+                if (rRet < 0) return rRet;
+                av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
+                outPkt.pkt->stream_index = 0;
+                int wRet = av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
+                av_packet_unref(outPkt.pkt);
+                if (wRet < 0) return wRet;
+            }
+        }
+        return 0;
+    };
+
+    auto pushResampledFrame = [&](const uint8_t** inData, int inSamples) -> int {
+        int dstNb = av_rescale_rnd(
+            swr_get_delay(swrGuard.ctx, srcSr) + inSamples,
+            targetSr,
+            srcSr,
+            AV_ROUND_UP
+        );
+        if (dstNb <= 0) return 0;
+
+        av_frame_unref(resampFrame.frame);
+        resampFrame.frame->nb_samples = dstNb;
+        av_channel_layout_copy(&resampFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
+        resampFrame.frame->format = encGuard.ctx->sample_fmt;
+        resampFrame.frame->sample_rate = targetSr;
+        int gRet = av_frame_get_buffer(resampFrame.frame, 0);
+        if (gRet < 0) return gRet;
+
+        int conv = swr_convert(swrGuard.ctx, resampFrame.frame->data, dstNb, inData, inSamples);
+        if (conv < 0) return conv;
+        if (conv > 0) {
+            if (av_audio_fifo_realloc(fifoGuard.fifo, av_audio_fifo_size(fifoGuard.fifo) + conv) < 0) {
+                return AVERROR(ENOMEM);
+            }
+            av_audio_fifo_write(fifoGuard.fifo, reinterpret_cast<void**>(resampFrame.frame->data), conv);
+            return drainFifoAndEncode(false);
+        }
+        return 0;
+    };
+
+    std::string transcodeMsg = "Transcoding (" + activeCodec + " / FFmpeg 6.1.0)...";
+    reportProgress(env, listener, 0.08f, transcodeMsg.c_str());
+
+    while (av_read_frame(inGuard.ctx, inPkt.pkt) >= 0) {
+        if (inPkt.pkt->stream_index == audioIdx) {
+            int sRet = avcodec_send_packet(decGuard.ctx, inPkt.pkt);
+            if (sRet >= 0) {
+                while (true) {
+                    int rRet = avcodec_receive_frame(decGuard.ctx, decFrame.frame);
+                    if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+                    if (rRet < 0) {
+                        av_packet_unref(inPkt.pkt);
+                        setConvError("Decoder error: " + ffmpegErrStr(rRet));
+                        return rRet;
+                    }
+
+                    ret = pushResampledFrame(
+                        const_cast<const uint8_t**>(decFrame.frame->extended_data),
+                        decFrame.frame->nb_samples
+                    );
+                    if (ret < 0) {
+                        av_frame_unref(decFrame.frame);
+                        av_packet_unref(inPkt.pkt);
+                        return ret;
+                    }
+
+                    progressCounter++;
+                    if (progressCounter % 20 == 0 && totalDurationUs > 0) {
+                        int64_t curUs = av_rescale_q(nextPts, encGuard.ctx->time_base, AVRational{1, AV_TIME_BASE});
+                        float p = static_cast<float>(curUs) / static_cast<float>(totalDurationUs);
+                        reportProgress(env, listener, 0.08f + std::min(0.88f, p * 0.88f), "Encoding audio stream...");
+                    }
+                    av_frame_unref(decFrame.frame);
+                }
+            }
+        }
+        av_packet_unref(inPkt.pkt);
+    }
+
+    avcodec_send_packet(decGuard.ctx, nullptr);
+    while (true) {
+        int rRet = avcodec_receive_frame(decGuard.ctx, decFrame.frame);
+        if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+        if (rRet < 0) break;
+        ret = pushResampledFrame(
+            const_cast<const uint8_t**>(decFrame.frame->extended_data),
+            decFrame.frame->nb_samples
+        );
+        av_frame_unref(decFrame.frame);
+        if (ret < 0) return ret;
+    }
+
+    while (swr_get_delay(swrGuard.ctx, srcSr) > 0) {
+        int prevSize = av_audio_fifo_size(fifoGuard.fifo);
+        ret = pushResampledFrame(nullptr, 0);
+        if (ret < 0 || av_audio_fifo_size(fifoGuard.fifo) == prevSize) break;
+    }
+
+    ret = drainFifoAndEncode(true);
+    if (ret < 0) return ret;
+
+    avcodec_send_frame(encGuard.ctx, nullptr);
+    while (true) {
+        int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
+        if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+        if (rRet < 0) return rRet;
+        av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
+        outPkt.pkt->stream_index = 0;
+        av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
+        av_packet_unref(outPkt.pkt);
+    }
+
+    ret = av_write_trailer(outGuard.ctx);
+    if (ret < 0) {
+        setConvError("Failed to finalize output file: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    reportProgress(env, listener, 1.0f, "Conversion complete.");
+    return 0;
 }
 
 #endif // FFMPEG_CONVERTER_ENABLED
@@ -200,9 +701,13 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeGetSupportedFormats(
     jobject /* thiz */
 ) {
     static const char* kFormats[] = {
-        "ogg", "opus", "m4a", "aac", "flac", "wma", "wav", "amr", "wv",
-        "mp3", "mp2", "ac3", "eac3", "alac", "aiff", "ape", "tta", "caf",
-        "3gp", "webm", "mka", "m4b", "mp4"
+        "mp3", "m4a", "m4b", "m4c", "m4d", "aac", "mp4", "3gp", "3g2", "3ga",
+        "alac", "flac", "ogg", "oga", "opus", "wma", "asf", "wav", "amr",
+        "amrnb", "amrwb", "awb", "wv", "mp2", "mp1", "ac3", "eac3",
+        "aiff", "aif", "aifc", "au", "snd", "caf", "w64", "ape", "tta",
+        "tak", "mpc", "shn", "dts", "mlp", "truehd", "dsf", "dff",
+        "mka", "webm", "spx", "gsm", "sbc", "ra", "rm", "oma", "voc",
+        "m4r", "m4p", "mov"
     };
     const jsize len = static_cast<jsize>(sizeof(kFormats) / sizeof(kFormats[0]));
     jclass strCls = env->FindClass("java/lang/String");
@@ -258,24 +763,21 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeProbeAudioInfo(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
+Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeDecodeToPcmFile(
     JNIEnv* env,
     jobject /* thiz */,
     jstring jInputPath,
-    jstring jOutputPath,
-    jint bitrateMode,
-    jint bitrateKbps,
-    jint vbrQuality,
-    jint sampleRateHz,
-    jint channels,
+    jstring jOutputPcmPath,
+    jint targetSampleRateHz,
+    jint targetChannels,
     jobject listener
 ) {
 #if FFMPEG_CONVERTER_ENABLED
     g_conv_last_error.clear();
     const std::string inputPath = jstringToStdString(env, jInputPath);
-    const std::string outputPath = jstringToStdString(env, jOutputPath);
+    const std::string outputPcmPath = jstringToStdString(env, jOutputPcmPath);
 
-    reportProgress(env, listener, 0.03f, "Opening audio source (FFmpeg 6.1.0)...");
+    reportProgress(env, listener, 0.05f, "Decoding source via FFmpeg 6.1.0...");
 
     FormatInputGuard inGuard;
     int ret = avformat_open_input(&inGuard.ctx, inputPath.c_str(), nullptr, nullptr);
@@ -283,16 +785,14 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
         setConvError("Failed to open input audio: " + ffmpegErrStr(ret));
         return ret;
     }
-
     ret = avformat_find_stream_info(inGuard.ctx, nullptr);
     if (ret < 0) {
         setConvError("Failed to read stream metadata: " + ffmpegErrStr(ret));
         return ret;
     }
-
     int audioIdx = av_find_best_stream(inGuard.ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (audioIdx < 0) {
-        setConvError("No audio stream found in source file.");
+        setConvError("No audio stream found.");
         return AVERROR_STREAM_NOT_FOUND;
     }
 
@@ -306,119 +806,19 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
     CodecContextGuard decGuard;
     decGuard.ctx = avcodec_alloc_context3(decoder);
     if (!decGuard.ctx) return AVERROR(ENOMEM);
-
     ret = avcodec_parameters_to_context(decGuard.ctx, inStream->codecpar);
-    if (ret < 0) {
-        setConvError("Failed to copy decoder parameters: " + ffmpegErrStr(ret));
-        return ret;
-    }
+    if (ret < 0) return ret;
     decGuard.ctx->pkt_timebase = inStream->time_base;
-
     ret = avcodec_open2(decGuard.ctx, decoder, nullptr);
     if (ret < 0) {
-        setConvError("Failed to open source decoder: " + ffmpegErrStr(ret));
+        setConvError("Failed to open decoder: " + ffmpegErrStr(ret));
         return ret;
     }
 
-    const AVCodec* encoder = avcodec_find_encoder_by_name("libmp3lame");
-    if (!encoder) encoder = avcodec_find_encoder(AV_CODEC_ID_MP3);
-    if (!encoder) {
-        setConvError("libmp3lame encoder not found in libabrconverter.so.");
-        return AVERROR_ENCODER_NOT_FOUND;
-    }
-
-    // Determine target sample rate (supports 8k, 11.025k, 12k, 16k, 22.05k, 24k, 32k, 44.1k, 48k)
     int srcSr = decGuard.ctx->sample_rate > 0 ? decGuard.ctx->sample_rate : 44100;
-    int targetSr = (sampleRateHz > 0) ? snapToMp3SampleRate(sampleRateHz) : snapToMp3SampleRate(srcSr);
-    if (sampleRateHz == 0 && bitrateMode != BITRATE_MODE_VBR) {
-        if (bitrateKbps > 0 && bitrateKbps < 32 && targetSr >= 32000) {
-            targetSr = 24000;
-        } else if (bitrateKbps > 160 && targetSr < 32000) {
-            targetSr = 44100;
-        }
-    }
-
     int srcCh = decGuard.ctx->ch_layout.nb_channels > 0 ? decGuard.ctx->ch_layout.nb_channels : 2;
-    int targetCh = (channels == 1 || channels == 2) ? channels : std::max(1, std::min(2, srcCh));
-
-    FormatOutputGuard outGuard;
-    ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, "mp3", outputPath.c_str());
-    if (ret < 0 || !outGuard.ctx) {
-        setConvError("Failed to create MP3 output container: " + ffmpegErrStr(ret));
-        return ret < 0 ? ret : AVERROR_UNKNOWN;
-    }
-
-    // Preserve source metadata tags (title, artist, album, etc.)
-    av_dict_copy(&outGuard.ctx->metadata, inGuard.ctx->metadata, 0);
-
-    AVStream* outStream = avformat_new_stream(outGuard.ctx, nullptr);
-    if (!outStream) return AVERROR(ENOMEM);
-
-    CodecContextGuard encGuard;
-    encGuard.ctx = avcodec_alloc_context3(encoder);
-    if (!encGuard.ctx) return AVERROR(ENOMEM);
-
-    encGuard.ctx->sample_rate = targetSr;
-    av_channel_layout_default(&encGuard.ctx->ch_layout, targetCh);
-    encGuard.ctx->time_base = AVRational{1, targetSr};
-
-    encGuard.ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    if (encoder->sample_fmts) {
-        bool hasFltp = false;
-        for (const enum AVSampleFormat* p = encoder->sample_fmts; *p != AV_SAMPLE_FMT_NONE; ++p) {
-            if (*p == AV_SAMPLE_FMT_FLTP) {
-                hasFltp = true;
-                break;
-            }
-        }
-        if (!hasFltp) encGuard.ctx->sample_fmt = encoder->sample_fmts[0];
-    }
-
-    if (bitrateMode == BITRATE_MODE_VBR) {
-        int clampedQ = std::max(0, std::min(9, vbrQuality));
-        encGuard.ctx->flags |= AV_CODEC_FLAG_QSCALE;
-        encGuard.ctx->global_quality = FF_QP2LAMBDA * clampedQ;
-        av_opt_set_int(encGuard.ctx->priv_data, "abr", 0, 0);
-        LOGI("Configuring LAME VBR: q=%d, sr=%d Hz, ch=%d", clampedQ, targetSr, targetCh);
-    } else if (bitrateMode == BITRATE_MODE_ABR) {
-        int clampedAbr = clampAbrBitrateForSampleRate(bitrateKbps > 0 ? bitrateKbps : 192, targetSr);
-        encGuard.ctx->bit_rate = static_cast<int64_t>(clampedAbr) * 1000LL;
-        av_opt_set_int(encGuard.ctx->priv_data, "abr", 1, 0);
-        LOGI("Configuring LAME ABR: %d kbps, sr=%d Hz, ch=%d", clampedAbr, targetSr, targetCh);
-    } else {
-        int snappedCbr = snapCbrBitrateForSampleRate(bitrateKbps > 0 ? bitrateKbps : 192, targetSr);
-        encGuard.ctx->bit_rate = static_cast<int64_t>(snappedCbr) * 1000LL;
-        av_opt_set_int(encGuard.ctx->priv_data, "abr", 0, 0);
-        LOGI("Configuring LAME CBR: %d kbps, sr=%d Hz, ch=%d", snappedCbr, targetSr, targetCh);
-    }
-
-    if (outGuard.ctx->oformat->flags & AVFMT_GLOBALHEADER) {
-        encGuard.ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    ret = avcodec_open2(encGuard.ctx, encoder, nullptr);
-    if (ret < 0) {
-        setConvError("Failed to open LAME MP3 encoder: " + ffmpegErrStr(ret));
-        return ret;
-    }
-
-    ret = avcodec_parameters_from_context(outStream->codecpar, encGuard.ctx);
-    if (ret < 0) return ret;
-    outStream->time_base = encGuard.ctx->time_base;
-
-    if (!(outGuard.ctx->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&outGuard.ctx->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
-        if (ret < 0) {
-            setConvError("Failed to open output MP3 path: " + ffmpegErrStr(ret));
-            return ret;
-        }
-    }
-
-    ret = avformat_write_header(outGuard.ctx, nullptr);
-    if (ret < 0) {
-        setConvError("Failed to write MP3 header: " + ffmpegErrStr(ret));
-        return ret;
-    }
+    int dstSr = targetSampleRateHz > 0 ? targetSampleRateHz : srcSr;
+    int dstCh = (targetChannels == 1 || targetChannels == 2) ? targetChannels : std::max(1, std::min(2, srcCh));
 
     AVChannelLayout inLayout{};
     if (decGuard.ctx->ch_layout.nb_channels > 0) {
@@ -426,13 +826,15 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
     } else {
         av_channel_layout_default(&inLayout, srcCh);
     }
+    AVChannelLayout outLayout{};
+    av_channel_layout_default(&outLayout, dstCh);
 
     SwrGuard swrGuard;
     ret = swr_alloc_set_opts2(
         &swrGuard.ctx,
-        &encGuard.ctx->ch_layout,
-        encGuard.ctx->sample_fmt,
-        targetSr,
+        &outLayout,
+        AV_SAMPLE_FMT_S16,
+        dstSr,
         &inLayout,
         decGuard.ctx->sample_fmt,
         srcSr,
@@ -440,15 +842,17 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
         nullptr
     );
     av_channel_layout_uninit(&inLayout);
+    av_channel_layout_uninit(&outLayout);
     if (ret < 0 || !swrGuard.ctx || swr_init(swrGuard.ctx) < 0) {
-        setConvError("Failed to initialize audio resampler.");
+        setConvError("Failed to initialize PCM resampler.");
         return ret < 0 ? ret : AVERROR_UNKNOWN;
     }
 
-    const int frameSize = (encGuard.ctx->frame_size > 0) ? encGuard.ctx->frame_size : 1152;
-    FifoGuard fifoGuard;
-    fifoGuard.fifo = av_audio_fifo_alloc(encGuard.ctx->sample_fmt, targetCh, frameSize * 8);
-    if (!fifoGuard.fifo) return AVERROR(ENOMEM);
+    FILE* fp = std::fopen(outputPcmPath.c_str(), "wb");
+    if (!fp) {
+        setConvError("Failed to open temporary PCM file for writing.");
+        return AVERROR(EIO);
+    }
 
     int64_t totalDurationUs = 0;
     if (inStream->duration != AV_NOPTS_VALUE && inStream->time_base.den > 0) {
@@ -458,164 +862,169 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
     }
 
     PacketGuard inPkt;
-    PacketGuard outPkt;
     FrameGuard decFrame;
-    FrameGuard resampFrame;
-    int64_t nextPts = 0;
-    int progressCounter = 0;
+    std::vector<int16_t> outBuf;
+    int64_t writtenSamples = 0;
 
-    auto drainFifoAndEncode = [&](bool flushAll) -> int {
-        while (av_audio_fifo_size(fifoGuard.fifo) >= frameSize ||
-               (flushAll && av_audio_fifo_size(fifoGuard.fifo) > 0)) {
-            int curFrames = std::min(frameSize, av_audio_fifo_size(fifoGuard.fifo));
-            FrameGuard encFrame;
-            encFrame.frame->nb_samples = curFrames;
-            av_channel_layout_copy(&encFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
-            encFrame.frame->format = encGuard.ctx->sample_fmt;
-            encFrame.frame->sample_rate = targetSr;
-            int gRet = av_frame_get_buffer(encFrame.frame, 0);
-            if (gRet < 0) return gRet;
-
-            int read = av_audio_fifo_read(
-                fifoGuard.fifo,
-                reinterpret_cast<void**>(encFrame.frame->data),
-                curFrames
-            );
-            if (read < curFrames) encFrame.frame->nb_samples = read;
-            encFrame.frame->pts = nextPts;
-            nextPts += encFrame.frame->nb_samples;
-
-            int sRet = avcodec_send_frame(encGuard.ctx, encFrame.frame);
-            if (sRet < 0) {
-                setConvError("MP3 encoder error: " + ffmpegErrStr(sRet));
-                return sRet;
-            }
-
-            while (true) {
-                int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
-                if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
-                if (rRet < 0) return rRet;
-                av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
-                outPkt.pkt->stream_index = 0;
-                int wRet = av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
-                av_packet_unref(outPkt.pkt);
-                if (wRet < 0) return wRet;
-            }
-        }
-        return 0;
-    };
-
-    auto pushResampledFrame = [&](const uint8_t** inData, int inSamples) -> int {
+    auto convertAndWrite = [&](const uint8_t** inData, int inSamples) -> int {
         int dstNb = av_rescale_rnd(
             swr_get_delay(swrGuard.ctx, srcSr) + inSamples,
-            targetSr,
+            dstSr,
             srcSr,
             AV_ROUND_UP
         );
         if (dstNb <= 0) return 0;
-
-        av_frame_unref(resampFrame.frame);
-        resampFrame.frame->nb_samples = dstNb;
-        av_channel_layout_copy(&resampFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
-        resampFrame.frame->format = encGuard.ctx->sample_fmt;
-        resampFrame.frame->sample_rate = targetSr;
-        int gRet = av_frame_get_buffer(resampFrame.frame, 0);
-        if (gRet < 0) return gRet;
-
-        int conv = swr_convert(swrGuard.ctx, resampFrame.frame->data, dstNb, inData, inSamples);
+        outBuf.resize(static_cast<size_t>(dstNb) * static_cast<size_t>(dstCh));
+        uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(outBuf.data())};
+        int conv = swr_convert(swrGuard.ctx, outPtrs, dstNb, inData, inSamples);
         if (conv < 0) return conv;
         if (conv > 0) {
-            if (av_audio_fifo_realloc(fifoGuard.fifo, av_audio_fifo_size(fifoGuard.fifo) + conv) < 0) {
-                return AVERROR(ENOMEM);
-            }
-            av_audio_fifo_write(fifoGuard.fifo, reinterpret_cast<void**>(resampFrame.frame->data), conv);
-            return drainFifoAndEncode(false);
+            std::fwrite(outBuf.data(), sizeof(int16_t), static_cast<size_t>(conv) * static_cast<size_t>(dstCh), fp);
+            writtenSamples += conv;
         }
         return 0;
     };
 
-    reportProgress(env, listener, 0.08f, "Transcoding to MP3 (FFmpeg 6.1.0 + LAME)...");
-
+    int pktCount = 0;
     while (av_read_frame(inGuard.ctx, inPkt.pkt) >= 0) {
         if (inPkt.pkt->stream_index == audioIdx) {
-            int sRet = avcodec_send_packet(decGuard.ctx, inPkt.pkt);
-            if (sRet >= 0) {
+            if (avcodec_send_packet(decGuard.ctx, inPkt.pkt) >= 0) {
                 while (true) {
                     int rRet = avcodec_receive_frame(decGuard.ctx, decFrame.frame);
                     if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
                     if (rRet < 0) {
+                        std::fclose(fp);
                         av_packet_unref(inPkt.pkt);
-                        setConvError("Decoder error: " + ffmpegErrStr(rRet));
                         return rRet;
                     }
-
-                    ret = pushResampledFrame(
+                    ret = convertAndWrite(
                         const_cast<const uint8_t**>(decFrame.frame->extended_data),
                         decFrame.frame->nb_samples
                     );
+                    av_frame_unref(decFrame.frame);
                     if (ret < 0) {
-                        av_frame_unref(decFrame.frame);
+                        std::fclose(fp);
                         av_packet_unref(inPkt.pkt);
                         return ret;
                     }
-
-                    progressCounter++;
-                    if (progressCounter % 20 == 0 && totalDurationUs > 0) {
-                        int64_t curUs = av_rescale_q(nextPts, encGuard.ctx->time_base, AVRational{1, AV_TIME_BASE});
+                    pktCount++;
+                    if (pktCount % 25 == 0 && totalDurationUs > 0) {
+                        int64_t curUs = (writtenSamples * AV_TIME_BASE) / dstSr;
                         float p = static_cast<float>(curUs) / static_cast<float>(totalDurationUs);
-                        reportProgress(env, listener, 0.08f + std::min(0.88f, p * 0.88f), "Encoding MP3 stream...");
+                        reportProgress(env, listener, 0.05f + std::min(0.45f, p * 0.45f), "Decoding source audio...");
                     }
-                    av_frame_unref(decFrame.frame);
                 }
             }
         }
         av_packet_unref(inPkt.pkt);
     }
 
-    // Flush decoder
     avcodec_send_packet(decGuard.ctx, nullptr);
     while (true) {
         int rRet = avcodec_receive_frame(decGuard.ctx, decFrame.frame);
         if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
         if (rRet < 0) break;
-        ret = pushResampledFrame(
+        convertAndWrite(
             const_cast<const uint8_t**>(decFrame.frame->extended_data),
             decFrame.frame->nb_samples
         );
         av_frame_unref(decFrame.frame);
-        if (ret < 0) return ret;
     }
 
-    // Flush resampler delay
     while (swr_get_delay(swrGuard.ctx, srcSr) > 0) {
-        int prevSize = av_audio_fifo_size(fifoGuard.fifo);
-        ret = pushResampledFrame(nullptr, 0);
-        if (ret < 0 || av_audio_fifo_size(fifoGuard.fifo) == prevSize) break;
+        int64_t before = writtenSamples;
+        if (convertAndWrite(nullptr, 0) < 0 || writtenSamples == before) break;
     }
 
-    ret = drainFifoAndEncode(true);
-    if (ret < 0) return ret;
-
-    // Flush encoder
-    avcodec_send_frame(encGuard.ctx, nullptr);
-    while (true) {
-        int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
-        if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
-        if (rRet < 0) return rRet;
-        av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
-        outPkt.pkt->stream_index = 0;
-        av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
-        av_packet_unref(outPkt.pkt);
-    }
-
-    ret = av_write_trailer(outGuard.ctx);
-    if (ret < 0) {
-        setConvError("Failed to finalize MP3 file: " + ffmpegErrStr(ret));
-        return ret;
-    }
-
-    reportProgress(env, listener, 1.0f, "MP3 conversion complete.");
+    std::fclose(fp);
     return 0;
+#else
+    (void)jInputPath;
+    (void)jOutputPcmPath;
+    (void)targetSampleRateHz;
+    (void)targetChannels;
+    (void)listener;
+    setConvError("FFmpeg 6.1.0 headers not linked in this build.");
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertAudio(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jInputPath,
+    jstring jOutputPath,
+    jstring jMuxerName,
+    jstring jCodecName,
+    jint bitrateMode,
+    jint bitrateKbps,
+    jint vbrQuality,
+    jint sampleRateHz,
+    jint channels,
+    jobject listener
+) {
+#if FFMPEG_CONVERTER_ENABLED
+    const std::string inputPath = jstringToStdString(env, jInputPath);
+    const std::string outputPath = jstringToStdString(env, jOutputPath);
+    const std::string muxerName = jstringToStdString(env, jMuxerName);
+    const std::string codecName = jstringToStdString(env, jCodecName);
+    return convertAudioInternal(
+        env,
+        inputPath,
+        outputPath,
+        muxerName,
+        codecName,
+        bitrateMode,
+        bitrateKbps,
+        vbrQuality,
+        sampleRateHz,
+        channels,
+        listener
+    );
+#else
+    (void)jInputPath;
+    (void)jOutputPath;
+    (void)jMuxerName;
+    (void)jCodecName;
+    (void)bitrateMode;
+    (void)bitrateKbps;
+    (void)vbrQuality;
+    (void)sampleRateHz;
+    (void)channels;
+    (void)listener;
+    setConvError("FFmpeg 6.1.0 headers not linked in this build.");
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jInputPath,
+    jstring jOutputPath,
+    jint bitrateMode,
+    jint bitrateKbps,
+    jint vbrQuality,
+    jint sampleRateHz,
+    jint channels,
+    jobject listener
+) {
+#if FFMPEG_CONVERTER_ENABLED
+    return convertAudioInternal(
+        env,
+        jstringToStdString(env, jInputPath),
+        jstringToStdString(env, jOutputPath),
+        "mp3",
+        "libmp3lame",
+        bitrateMode,
+        bitrateKbps,
+        vbrQuality,
+        sampleRateHz,
+        channels,
+        listener
+    );
 #else
     (void)jInputPath;
     (void)jOutputPath;

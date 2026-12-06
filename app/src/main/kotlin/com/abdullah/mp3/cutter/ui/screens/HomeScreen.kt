@@ -71,7 +71,11 @@ fun HomeScreen(
     onPlayExport: (ExportedAudio) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val supportedFormats = listOf("MP3", "OGG", "OPUS", "M4A", "AAC", "FLAC", "WMA", "WAV", "AMR", "WV")
+    val supportedFormats = listOf(
+        "MP3", "M4A", "M4B", "M4C", "M4D", "FLAC", "OGG", "OPUS",
+        "WMA", "AMRNB", "AMRWB", "WAV", "ALAC", "AAC", "AC3", "EAC3",
+        "MP2", "AIFF", "WV", "TTA", "CAF", "W64", "MKA", "WEBM"
+    )
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -222,7 +226,7 @@ fun HomeScreen(
                         )
                         StudioToolCard(
                             title = "Converter",
-                            subtitle = "Convert to MP3, M4A, WAV",
+                            subtitle = "MP3, M4B, FLAC, OGG, AMR & 20+",
                             badge = "CONVERT",
                             icon = Icons.Rounded.SwapHoriz,
                             accent = StudioMint,

@@ -16,10 +16,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -33,15 +35,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.abdullah.mp3.cutter.audio.NativeAudioBridge
 import com.abdullah.mp3.cutter.audio.PlayerState
-import com.abdullah.mp3.cutter.model.BitrateOption
 import com.abdullah.mp3.cutter.model.Mp3BitrateMode
 import com.abdullah.mp3.cutter.model.Mp3EncodingSpecs
 import com.abdullah.mp3.cutter.model.OutputFormat
@@ -72,7 +74,7 @@ fun ConverterScreen(
         if (uri != null) viewModel.loadConverterTrack(uri)
     }
     val launchPicker = {
-        picker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
+        picker.launch(arrayOf("*/*"))
     }
 
     Box(
@@ -98,7 +100,7 @@ fun ConverterScreen(
                 item {
                     EmptyAudioPickerCard(
                         title = "Select Audio to Convert",
-                        subtitle = "Choose an audio file",
+                        subtitle = "Supports MP3, M4A, M4B, M4C, M4D, FLAC, OGG, OPUS, WMA, AMRNB, AMRWB, WAV & more",
                         buttonLabel = "Choose File",
                         accentColor = StudioMint,
                         isLoading = state.isLoadingTrack,
@@ -112,7 +114,8 @@ fun ConverterScreen(
                         track = track,
                         isPlaying = playerState.activeSourceId == track.id && playerState.isPlaying,
                         onTogglePlay = { viewModel.toggleTrackPlayback(track) },
-                        onChangeFile = launchPicker
+                        onChangeFile = launchPicker,
+                        showPlayButton = true
                     )
                 }
 
@@ -138,77 +141,132 @@ fun ConverterScreen(
                 }
 
                 item {
-                    Text("Target Format", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Target Format", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "${OutputFormat.converterTargets().size} formats (FFmpeg 6.1.0)",
+                            style = MonoLabelSmall,
+                            color = StudioMint
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutputFormat.converterTargets().forEach { fmt ->
                             val supported = viewModel.encoderAvailability[fmt] == true
                             val isSelected = state.targetFormat == fmt
                             Surface(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(14.dp))
                                     .then(
                                         if (isSelected) {
                                             Modifier.border(
                                                 2.dp,
                                                 StudioMint,
-                                                RoundedCornerShape(18.dp)
+                                                RoundedCornerShape(14.dp)
                                             )
-                                        } else Modifier
+                                        } else {
+                                            Modifier.border(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                        }
                                     )
                                     .clickable(enabled = supported) {
                                         viewModel.setConverterTargetFormat(fmt)
                                     }
-                                    .testTag("converter_format_${fmt.extension}"),
-                                color = if (isSelected) {
-                                    StudioMint.copy(alpha = 0.12f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainer
+                                    .testTag("converter_format_${fmt.name.lowercase()}"),
+                                color = when {
+                                    isSelected -> StudioMint.copy(alpha = 0.16f)
+                                    supported -> MaterialTheme.colorScheme.surfaceContainer
+                                    else -> MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.45f)
                                 },
-                                shape = RoundedCornerShape(18.dp)
+                                shape = RoundedCornerShape(14.dp)
                             ) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = fmt.displayName,
-                                                style = MaterialTheme.typography.titleMedium
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Surface(
-                                                color = StudioMint.copy(alpha = 0.18f),
-                                                shape = RoundedCornerShape(6.dp)
-                                            ) {
-                                                Text(
-                                                    text = if (supported) fmt.badge else "API ${fmt.minApiLevel}+",
-                                                    style = MonoLabelSmall,
-                                                    color = StudioMint,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
+                                    Text(
+                                        text = fmt.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (supported) {
+                                            if (isSelected) StudioMint else MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                                         }
-                                        Spacer(Modifier.height(4.dp))
+                                    )
+                                    Surface(
+                                        color = StudioMint.copy(alpha = if (supported) 0.16f else 0.08f),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
                                         Text(
-                                            text = fmt.description,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            text = if (supported) ".${fmt.extension}" else "FFMPEG",
+                                            style = MonoLabelSmall,
+                                            color = if (supported) StudioMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                     if (isSelected) {
                                         Icon(
                                             imageVector = Icons.Rounded.CheckCircle,
                                             contentDescription = "Selected",
-                                            tint = StudioMint
+                                            tint = StudioMint,
+                                            modifier = Modifier.size(16.dp)
                                         )
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    val selectedFmt = state.targetFormat
+                    val selectedSupported = viewModel.encoderAvailability[selectedFmt] == true
+                    Surface(
+                        color = StudioMint.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, StudioMint.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "${selectedFmt.displayName} (.${selectedFmt.extension})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = StudioMint
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    color = StudioMint.copy(alpha = 0.20f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (selectedSupported) selectedFmt.badge else "FFMPEG NDK",
+                                        style = MonoLabelSmall,
+                                        color = StudioMint,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = selectedFmt.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -264,6 +322,20 @@ fun ConverterScreen(
                                                 color = StudioMint
                                             )
                                         }
+                                        OutlinedTextField(
+                                            value = state.bitrateInputText,
+                                            onValueChange = viewModel::setConverterBitrateText,
+                                            label = { Text("Custom ABR Bitrate (${abrRange.first}–${abrRange.last} kbps)") },
+                                            suffix = { Text("kbps") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            supportingText = {
+                                                Text("Type any bitrate between ${abrRange.first} and ${abrRange.last} kbps or pick a preset below.")
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("converter_bitrate_input")
+                                        )
                                         Slider(
                                             value = state.mp3BitrateKbps.coerceIn(abrRange).toFloat(),
                                             onValueChange = { viewModel.setConverterMp3BitrateKbps(it.roundToInt()) },
@@ -316,6 +388,20 @@ fun ConverterScreen(
                                                 color = StudioMint
                                             )
                                         }
+                                        OutlinedTextField(
+                                            value = state.bitrateInputText,
+                                            onValueChange = viewModel::setConverterBitrateText,
+                                            label = { Text("Custom CBR Bitrate (${validCbr.first()}–${validCbr.last()} kbps)") },
+                                            suffix = { Text("kbps") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            supportingText = {
+                                                Text("Nearest valid MP3 CBR frame rate (${state.mp3BitrateKbps} kbps) will be applied.")
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("converter_bitrate_input")
+                                        )
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -340,40 +426,123 @@ fun ConverterScreen(
                                     }
                                 }
                             } else if (state.targetFormat.supportsBitrate) {
-                                Text("Target Bitrate", style = MaterialTheme.typography.labelMedium)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    BitrateOption.entries.forEach { br ->
+                                val range = state.targetFormat.bitrateRangeKbps
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Target Bitrate", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        text = "${state.customBitrateKbps} kbps",
+                                        style = MonoTimestampStyle,
+                                        color = StudioMint
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = state.bitrateInputText,
+                                    onValueChange = viewModel::setConverterBitrateText,
+                                    label = { Text("Enter Bitrate (${range.first}–${range.last} kbps)") },
+                                    suffix = { Text("kbps") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    supportingText = {
+                                        val note = when (state.targetFormat) {
+                                            OutputFormat.AMRNB -> "AMR-NB snaps to standard speech rates (4.75–12.2 kbps)."
+                                            OutputFormat.AMRWB -> "AMR-WB snaps to HD voice rates (6.6–23.85 kbps)."
+                                            else -> "Valid range for ${state.targetFormat.displayName}: ${range.first}–${range.last} kbps."
+                                        }
+                                        Text(note)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("converter_bitrate_input")
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    state.targetFormat.presetBitratesKbps.forEach { kbps ->
                                         FilterChip(
-                                            selected = state.bitrate == br,
-                                            onClick = { viewModel.setConverterBitrate(br) },
-                                            label = { Text(br.label) }
+                                            selected = state.customBitrateKbps == kbps,
+                                            onClick = { viewModel.setConverterCustomBitrateKbps(kbps) },
+                                            label = { Text("${kbps}k") }
                                         )
                                     }
+                                }
+                            } else {
+                                Surface(
+                                    color = StudioMint.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "${state.targetFormat.displayName} is lossless — preserves full audio fidelity without bitrate compression.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioMint,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
                                 }
                             }
 
                             Text("Sample Rate", style = MaterialTheme.typography.labelMedium)
-                            val sampleRates = if (state.targetFormat == OutputFormat.MP3) {
-                                SampleRateOption.entries
-                            } else {
-                                listOf(
-                                    SampleRateOption.AUTO,
-                                    SampleRateOption.HZ_22050,
-                                    SampleRateOption.HZ_32000,
-                                    SampleRateOption.HZ_44100,
-                                    SampleRateOption.HZ_48000
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                sampleRates.forEach { sr ->
-                                    FilterChip(
-                                        selected = state.sampleRate == sr,
-                                        onClick = { viewModel.setConverterSampleRate(sr) },
-                                        label = { Text(sr.label) }
+                            when (state.targetFormat) {
+                                OutputFormat.AMRNB -> {
+                                    Text(
+                                        text = "Fixed at 8 kHz mono (AMR-NB voice standard).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioMint
                                     )
+                                }
+                                OutputFormat.AMRWB -> {
+                                    Text(
+                                        text = "Fixed at 16 kHz mono (AMR-WB HD voice standard).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioMint
+                                    )
+                                }
+                                OutputFormat.OPUS,
+                                OutputFormat.OGG_OPUS,
+                                OutputFormat.WEBM -> {
+                                    Text(
+                                        text = "Opus natively encodes at 48 kHz for best clarity.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioMint
+                                    )
+                                }
+                                else -> {
+                                    val sampleRates = when (state.targetFormat) {
+                                        OutputFormat.MP3 -> SampleRateOption.entries
+                                        OutputFormat.AC3,
+                                        OutputFormat.EAC3,
+                                        OutputFormat.MP2,
+                                        OutputFormat.OGG_VORBIS -> listOf(
+                                            SampleRateOption.AUTO,
+                                            SampleRateOption.HZ_32000,
+                                            SampleRateOption.HZ_44100,
+                                            SampleRateOption.HZ_48000
+                                        )
+                                        else -> listOf(
+                                            SampleRateOption.AUTO,
+                                            SampleRateOption.HZ_16000,
+                                            SampleRateOption.HZ_22050,
+                                            SampleRateOption.HZ_32000,
+                                            SampleRateOption.HZ_44100,
+                                            SampleRateOption.HZ_48000
+                                        )
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        sampleRates.forEach { sr ->
+                                            FilterChip(
+                                                selected = state.sampleRate == sr,
+                                                onClick = { viewModel.setConverterSampleRate(sr) },
+                                                label = { Text(sr.label) }
+                                            )
+                                        }
+                                    }
                                 }
                             }
 

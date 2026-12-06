@@ -36,8 +36,8 @@ env:
   BUILD_TOOLS_VER: "36.0.0"
   CMAKE_VER: "3.22.1"
   NDK_FALLBACK_VER: "27.3.13750724"
-  VERSION_CODE: "3"
-  VERSION_NAME: "1.0.3"
+  VERSION_CODE: "4"
+  VERSION_NAME: "1.0.4"
   GRADLE_VERSION: "9.3.1"
 
 jobs:
@@ -86,7 +86,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: native-build/prebuilt/${{ matrix.abi }}
-          key: native-prebuilt-win-${{ matrix.abi }}-api${{ env.MIN_SDK }}-ff612-610-lame3100-v2
+          key: native-prebuilt-win-${{ matrix.abi }}-api${{ env.MIN_SDK }}-ff612-610-lame3100-v3
 
       - name: Set up JDK 21
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -362,9 +362,11 @@ jobs:
           test -f "$LAME_PREFIX/lib/libmp3lame.a"
           test -f "$LAME_PREFIX/include/lame/lame.h"
 
-          AUDIO_DECODERS="aac*,ac3*,alac,amr*,ape,atrac*,cook,dca,dolby_e,dsd_*,eac3*,flac,g72*,gsm*,iac,ilbc,imc,mace*,mlp,mp1*,mp2*,mp3*,mpc*,nellymoser,opus,pcm_*,adpcm_*,qcelp,qdm*,ra_*,ralf,s302m,shorten,sipr,sonic,speex,tak,truehd,truespeech,tta,twinvq,vorbis,wavpack,wma*"
-          AUDIO_DEMUXERS="aac,ac3,aiff,amr,ape,asf,au,caf,concat,dsf,dts,dtshd,eac3,flac,gsm,ircam,matroska,mlp,mov,mp3,mpc,mpc8,ogg,oma,pcm_*,rm,shorten,tak,truehd,tta,voc,w64,wav,wv,xa,xwma"
-          AUDIO_PARSERS="aac,aac_latm,ac3,amr,dca,flac,gsm,mpegaudio,opus,tak,vorbis"
+          AUDIO_DECODERS="aac*,ac3*,alac,amr*,ape,aptx*,atrac*,binkaudio*,bmv_audio,bonk,cook,dca,dfpwm,dolby_e,dsd_*,dsicinaudio,dss_sp,eac3*,evrc,fastaudio,flac,ftr,g72*,gsm*,hca,hcom,iac,ilbc,imc,interplay_acm,m101,mace*,metasound,misc4,mlp,mp1*,mp2*,mp3*,mpc*,msbc,msnsiren,mtaf,nellymoser,on2avc,opus,osq,paf_audio,pcm_*,adpcm_*,qcelp,qdm*,qoa,ra_*,ralf,rka,s302m,sbc,shorten,sipr,siren,smackaud,sol_dpcm,sonic,speex,tak,truehd,truespeech,tta,twinvq,vmdaudio,vorbis,wady_dpcm,wavarc,wavesynth,wavpack,westwood_snd1,wma*,xma*"
+          AUDIO_DEMUXERS="aa,aac,ac3,act,adx,aea,afc,aiff,aix,alp,amr,ape,aptx,aptx_hd,asf,ast,au,avi,avr,bcstm,bfstm,bonk,brstm,caf,concat,daud,dfpwm,dsf,dss,dts,dtshd,eac3,epaf,ffmetadata,flac,flv,fsb,g722,g723_1,g726,g726le,g729,genh,gsm,hca,hcom,iff,ilbc,ircam,iss,laf,loas,lrc,matroska,mca,mlp,mov,mp3,mpc,mpc8,mpegps,mpegts,msf,mtaf,musx,mxf,nistsphere,nsp,nut,ogg,oma,osq,paf,pcm_*,pvf,qcp,qoa,rka,rm,rsd,rso,s337m,sbc,sdx,shn,siff,smk,sol,sox,spdif,svag,tak,thp,truehd,tta,vag,voc,vpk,vqf,w64,wady,wav,wavarc,wsd,wv,xa,xmd,xvag,xwma"
+          AUDIO_PARSERS="aac,aac_latm,ac3,amr,cook,dca,dolby_e,flac,g723_1,g729,gsm,mlp,mpegaudio,opus,sbc,sipr,tak,vorbis,xma"
+          AUDIO_ENCODERS="libmp3lame,aac,ac3,ac3_fixed,alac,eac3,flac,mp2,mp2fixed,opus,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le,tta,vorbis,wavpack,wmav1,wmav2"
+          AUDIO_MUXERS="adts,aiff,asf,au,caf,eac3,flac,ipod,matroska,mp2,mp3,mp4,ogg,opus,pcm_s16be,pcm_s16le,tgp,tta,w64,wav,webm,wv,ac3"
 
           verify_ffmpeg_config() {
             local files=("config.h")
@@ -375,13 +377,28 @@ jobs:
               CONFIG_ZLIB \
               CONFIG_LIBMP3LAME \
               CONFIG_LIBMP3LAME_ENCODER \
+              CONFIG_AAC_ENCODER \
+              CONFIG_FLAC_ENCODER \
+              CONFIG_OPUS_ENCODER \
+              CONFIG_VORBIS_ENCODER \
+              CONFIG_WMAV2_ENCODER \
+              CONFIG_ALAC_ENCODER \
               CONFIG_MP3_MUXER \
+              CONFIG_IPOD_MUXER \
+              CONFIG_FLAC_MUXER \
+              CONFIG_OGG_MUXER \
+              CONFIG_OPUS_MUXER \
+              CONFIG_ASF_MUXER \
+              CONFIG_WAV_MUXER \
               CONFIG_MP3_DECODER \
               CONFIG_MP3_DEMUXER \
               CONFIG_AAC_DECODER \
               CONFIG_FLAC_DECODER \
               CONFIG_OPUS_DECODER \
               CONFIG_VORBIS_DECODER \
+              CONFIG_WMAV2_DECODER \
+              CONFIG_AMRNB_DECODER \
+              CONFIG_AMRWB_DECODER \
               CONFIG_MOV_DEMUXER \
               CONFIG_MATROSKA_DEMUXER \
               CONFIG_FILE_PROTOCOL; do
@@ -429,8 +446,8 @@ jobs:
               --disable-vulkan \
               --disable-everything \
               --enable-protocol=file \
-              --enable-encoder=libmp3lame \
-              --enable-muxer=mp3 \
+              --enable-encoder="$AUDIO_ENCODERS" \
+              --enable-muxer="$AUDIO_MUXERS" \
               --enable-decoder="$AUDIO_DECODERS" \
               --enable-demuxer="$AUDIO_DEMUXERS" \
               --enable-parser="$AUDIO_PARSERS" \

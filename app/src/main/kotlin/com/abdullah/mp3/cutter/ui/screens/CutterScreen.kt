@@ -137,8 +137,7 @@ fun CutterScreen(
                 item {
                     SelectedTrackHeader(
                         track = track,
-                        isPlaying = isCutterPlaying,
-                        onTogglePlay = viewModel::toggleCutterPlayback,
+                        showPlayButton = false,
                         onChangeFile = launchPicker
                     )
                 }

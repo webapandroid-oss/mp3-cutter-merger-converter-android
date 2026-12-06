@@ -62,9 +62,10 @@ import com.abdullah.mp3.cutter.ui.theme.StudioMint
 @Composable
 fun SelectedTrackHeader(
     track: AudioTrackInfo,
-    isPlaying: Boolean,
-    onTogglePlay: () -> Unit,
+    isPlaying: Boolean = false,
+    onTogglePlay: () -> Unit = {},
     onChangeFile: () -> Unit,
+    showPlayButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -120,17 +121,19 @@ fun SelectedTrackHeader(
                 )
             }
 
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("track_preview_play_btn")
-            ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause preview" else "Play preview",
-                    tint = MaterialTheme.colorScheme.secondary
-                )
+            if (showPlayButton) {
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("track_preview_play_btn")
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause preview" else "Play preview",
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
             }
 
             TextButton(

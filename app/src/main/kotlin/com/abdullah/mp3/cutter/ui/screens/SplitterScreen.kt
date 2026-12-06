@@ -128,8 +128,7 @@ fun SplitterScreen(
                 item {
                     SelectedTrackHeader(
                         track = track,
-                        isPlaying = isSplitterPlaying,
-                        onTogglePlay = viewModel::toggleSplitterPlayback,
+                        showPlayButton = false,
                         onChangeFile = launchPicker
                     )
                 }

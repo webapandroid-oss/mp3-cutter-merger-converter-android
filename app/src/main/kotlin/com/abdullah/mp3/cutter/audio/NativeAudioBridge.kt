@@ -81,6 +81,27 @@ object NativeAudioBridge {
     external fun nativeGetConverterLastError(): String
     external fun nativeGetSupportedFormats(): Array<String>
     external fun nativeProbeAudioInfo(inputPath: String): LongArray?
+    external fun nativeDecodeToPcmFile(
+        inputPath: String,
+        outputPcmPath: String,
+        targetSampleRateHz: Int,
+        targetChannels: Int,
+        listener: NativeProgressListener?
+    ): Int
+
+    external fun nativeConvertAudio(
+        inputPath: String,
+        outputPath: String,
+        muxerName: String,
+        codecName: String,
+        bitrateMode: Int,
+        bitrateKbps: Int,
+        vbrQuality: Int,
+        sampleRateHz: Int,
+        channels: Int,
+        listener: NativeProgressListener?
+    ): Int
+
     external fun nativeConvertToMp3(
         inputPath: String,
         outputPath: String,

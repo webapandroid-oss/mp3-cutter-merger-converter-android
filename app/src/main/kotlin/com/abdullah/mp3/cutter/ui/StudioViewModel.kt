@@ -91,6 +91,8 @@ data class ConverterUiState(
     val bitrate: BitrateOption = BitrateOption.KBPS_192,
     val mp3BitrateMode: Mp3BitrateMode = Mp3BitrateMode.ABR,
     val mp3BitrateKbps: Int = 192,
+    val customBitrateKbps: Int = 192,
+    val bitrateInputText: String = "192",
     val vbrQuality: VbrQualityOption = VbrQualityOption.V2,
     val sampleRate: SampleRateOption = SampleRateOption.HZ_44100,
     val outputName: String = "",
@@ -857,6 +859,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     _converter.value = ConverterUiState(
                         track = info,
                         targetFormat = OutputFormat.MP3,
+                        mp3BitrateKbps = 192,
+                        customBitrateKbps = 192,
+                        bitrateInputText = "192",
                         outputName = base,
                         isLoadingTrack = false
                     )
@@ -868,11 +873,95 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setConverterTargetFormat(format: OutputFormat) {
-        _converter.update { it.copy(targetFormat = format) }
+        _converter.update { cur ->
+            val nextCustomBitrate = format.defaultBitrateKbps
+            val nextText = if (format == OutputFormat.MP3) {
+                cur.mp3BitrateKbps.toString()
+            } else {
+                nextCustomBitrate.toString()
+            }
+            val nextSampleRate = when (format) {
+                OutputFormat.OPUS,
+                OutputFormat.OGG_OPUS,
+                OutputFormat.WEBM -> SampleRateOption.HZ_48000
+                OutputFormat.AMRNB -> SampleRateOption.HZ_8000
+                OutputFormat.AMRWB -> SampleRateOption.HZ_16000
+                OutputFormat.AC3,
+                OutputFormat.EAC3,
+                OutputFormat.MP2,
+                OutputFormat.OGG_VORBIS -> if (cur.sampleRate.hz in 1..31_999) {
+                    SampleRateOption.HZ_44100
+                } else {
+                    cur.sampleRate
+                }
+                else -> if (cur.sampleRate.hz in 1..22_049 && format != OutputFormat.MP3) {
+                    SampleRateOption.HZ_44100
+                } else {
+                    cur.sampleRate
+                }
+            }
+            cur.copy(
+                targetFormat = format,
+                customBitrateKbps = nextCustomBitrate,
+                bitrateInputText = nextText,
+                sampleRate = nextSampleRate
+            )
+        }
     }
 
     fun setConverterBitrate(bitrate: BitrateOption) {
-        _converter.update { it.copy(bitrate = bitrate) }
+        val kbps = bitrate.bps / 1000
+        _converter.update { cur ->
+            val clamped = kbps.coerceIn(cur.targetFormat.bitrateRangeKbps)
+            cur.copy(
+                bitrate = bitrate,
+                customBitrateKbps = clamped,
+                bitrateInputText = if (cur.targetFormat == OutputFormat.MP3) cur.bitrateInputText else clamped.toString()
+            )
+        }
+    }
+
+    fun setConverterCustomBitrateKbps(kbps: Int) {
+        _converter.update { cur ->
+            val clamped = kbps.coerceIn(cur.targetFormat.bitrateRangeKbps)
+            cur.copy(
+                customBitrateKbps = clamped,
+                bitrateInputText = clamped.toString()
+            )
+        }
+    }
+
+    fun setConverterBitrateText(rawText: String) {
+        val filtered = rawText.filter { it.isDigit() }.take(3)
+        val parsed = filtered.toIntOrNull()
+        _converter.update { cur ->
+            if (cur.targetFormat == OutputFormat.MP3) {
+                val updatedKbps = if (parsed != null) {
+                    when (cur.mp3BitrateMode) {
+                        Mp3BitrateMode.CBR -> {
+                            val valid = Mp3EncodingSpecs.validCbrBitratesForSampleRate(cur.sampleRate.hz)
+                            valid.minByOrNull { kotlin.math.abs(it - parsed) } ?: parsed.coerceIn(8, 320)
+                        }
+                        Mp3BitrateMode.ABR -> {
+                            parsed.coerceIn(Mp3EncodingSpecs.validAbrRangeForSampleRate(cur.sampleRate.hz))
+                        }
+                        Mp3BitrateMode.VBR -> cur.mp3BitrateKbps
+                    }
+                } else {
+                    cur.mp3BitrateKbps
+                }
+                cur.copy(
+                    bitrateInputText = filtered,
+                    mp3BitrateKbps = updatedKbps
+                )
+            } else {
+                val updatedKbps = parsed?.coerceIn(cur.targetFormat.bitrateRangeKbps) ?: cur.customBitrateKbps
+                cur.copy(
+                    bitrateInputText = filtered,
+                    customBitrateKbps = updatedKbps
+                )
+            }
+        }
     }
 
     fun setConverterMp3BitrateMode(mode: Mp3BitrateMode) {
@@ -887,7 +976,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 Mp3BitrateMode.VBR -> cur.mp3BitrateKbps
             }
-            cur.copy(mp3BitrateMode = mode, mp3BitrateKbps = adjustedKbps)
+            cur.copy(
+                mp3BitrateMode = mode,
+                mp3BitrateKbps = adjustedKbps,
+                bitrateInputText = adjustedKbps.toString()
+            )
         }
     }
 
@@ -903,7 +996,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 Mp3BitrateMode.VBR -> kbps.coerceIn(16, 320)
             }
-            cur.copy(mp3BitrateKbps = clamped)
+            cur.copy(
+                mp3BitrateKbps = clamped,
+                bitrateInputText = clamped.toString()
+            )
         }
     }
 
@@ -924,7 +1020,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 else -> cur.mp3BitrateKbps
             }
-            cur.copy(sampleRate = rate, mp3BitrateKbps = adjustedKbps)
+            cur.copy(
+                sampleRate = rate,
+                mp3BitrateKbps = adjustedKbps,
+                bitrateInputText = if (cur.targetFormat == OutputFormat.MP3) adjustedKbps.toString() else cur.bitrateInputText
+            )
         }
     }
 
@@ -939,16 +1039,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _processing.value = ProcessingState.Running(0f, "Initializing format converter...")
             runCatching {
-                val targetBitrateBps = if (state.targetFormat == OutputFormat.MP3) {
-                    state.mp3BitrateKbps * 1000
+                val parsedInput = state.bitrateInputText.toIntOrNull()
+                val targetBitrateKbps = if (state.targetFormat == OutputFormat.MP3) {
+                    val raw = parsedInput ?: state.mp3BitrateKbps
+                    when (state.mp3BitrateMode) {
+                        Mp3BitrateMode.CBR -> {
+                            val valid = Mp3EncodingSpecs.validCbrBitratesForSampleRate(state.sampleRate.hz)
+                            valid.minByOrNull { kotlin.math.abs(it - raw) } ?: 192
+                        }
+                        Mp3BitrateMode.ABR -> {
+                            raw.coerceIn(Mp3EncodingSpecs.validAbrRangeForSampleRate(state.sampleRate.hz))
+                        }
+                        Mp3BitrateMode.VBR -> state.mp3BitrateKbps
+                    }
                 } else {
-                    state.bitrate.bps
+                    (parsedInput ?: state.customBitrateKbps).coerceIn(state.targetFormat.bitrateRangeKbps)
                 }
                 AudioCodecEngine.convertAudio(
                     context = appContext,
                     track = track,
                     targetFormat = state.targetFormat,
-                    bitrateBps = targetBitrateBps,
+                    bitrateBps = targetBitrateKbps * 1000,
                     sampleRateHz = state.sampleRate.hz,
                     outputBaseName = state.outputName.ifBlank { "converted_audio" },
                     bitrateMode = state.mp3BitrateMode,
