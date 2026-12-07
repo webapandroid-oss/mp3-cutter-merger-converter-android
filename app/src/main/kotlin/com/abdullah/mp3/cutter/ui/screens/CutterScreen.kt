@@ -217,6 +217,9 @@ fun CutterScreen(
                                 }
                             }
 
+                            val isReadyToCut = state.isCutRecordingActive ||
+                                (state.recordedCutStartMs != null && state.recordedCutEndMs != null)
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -238,82 +241,56 @@ fun CutterScreen(
                                     Text(if (isCutterPlaying) "Pause" else "Play")
                                 }
 
-                                val isArmedOrActive = state.isCutRecordingArmed || state.isCutRecordingActive
-                                val recordBtnColors = if (isArmedOrActive) {
-                                    ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                                    )
-                                } else {
-                                    ButtonDefaults.outlinedButtonColors()
-                                }
-                                OutlinedButton(
-                                    onClick = viewModel::toggleRecordCuttingSound,
-                                    colors = recordBtnColors,
+                                Button(
+                                    onClick = viewModel::toggleRecordOrCalculateCut,
+                                    colors = if (isReadyToCut) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    } else {
+                                        ButtonDefaults.buttonColors()
+                                    },
                                     modifier = Modifier
                                         .weight(1.45f)
                                         .height(50.dp)
                                         .minimumInteractiveComponentSize()
-                                        .testTag("cutter_record_cut_btn")
+                                        .testTag("cutter_record_and_cut_btn")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.FiberManualRecord,
-                                        contentDescription = "Record Cutting Sound",
-                                        tint = MaterialTheme.colorScheme.error,
+                                        imageVector = if (isReadyToCut) Icons.Rounded.ContentCut else Icons.Rounded.FiberManualRecord,
+                                        contentDescription = null,
+                                        tint = if (isReadyToCut) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.errorContainer
+                                        },
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = when {
-                                            state.isCutRecordingActive -> "Recording..."
-                                            state.isCutRecordingArmed -> "Tap Play"
-                                            else -> "Record Cutting Sound"
-                                        },
+                                        text = if (isReadyToCut) "Calculate & Cut" else "Record & Cut",
                                         maxLines = 1
                                     )
                                 }
                             }
 
-                            val startMark = state.recordedCutStartMs
-                            val endMark = if (state.isCutRecordingActive) currentSliderMs else state.recordedCutEndMs
-                            AnimatedVisibility(visible = state.isCutRecordingArmed || (startMark != null && endMark != null)) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                            if (isReadyToCut || state.isCutRecordingArmed) {
+                                TextButton(
+                                    onClick = viewModel::cancelCutRecording,
+                                    modifier = Modifier
+                                        .align(Alignment.End)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("cutter_cancel_mark_btn")
                                 ) {
-                                    Text(
-                                        text = when {
-                                            state.isCutRecordingActive && startMark != null ->
-                                                "Cutting: ${formatMinSecWords(startMark)} -> ${formatMinSecWords(currentSliderMs)}"
-                                            state.isCutRecordingArmed && startMark != null ->
-                                                "Ready at ${formatMinSecWords(startMark)} • Tap Play"
-                                            startMark != null && endMark != null ->
-                                                "${formatMinSecWords(startMark)} -> ${formatMinSecWords(endMark)}"
-                                            else -> ""
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(12.dp)
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
                                     )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Cancel Mark")
                                 }
-                            }
-
-                            val canCalculateCut = state.isCutRecordingActive ||
-                                (state.recordedCutStartMs != null && state.recordedCutEndMs != null) ||
-                                currentSliderMs >= 400L
-                            Button(
-                                onClick = viewModel::calculateAndCut,
-                                enabled = canCalculateCut,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(50.dp)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("cutter_calculate_and_cut_btn")
-                            ) {
-                                Icon(Icons.Rounded.ContentCut, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Calculate & Cut")
                             }
 
                             if (state.cutFeedbackMessage != null) {

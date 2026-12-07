@@ -313,7 +313,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun toggleRecordCuttingSound() {
+    fun toggleRecordOrCalculateCut() {
         val cur = _cutter.value
         val track = cur.track ?: return
         val cutterSourceId = "cutter_${track.id}"
@@ -325,26 +325,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             cur.sliderPositionMs.coerceIn(0L, track.durationMs)
         }
 
-        if (!cur.isCutRecordingArmed && !cur.isCutRecordingActive) {
-            _cutter.update {
-                it.copy(
-                    isCutRecordingArmed = true,
-                    isCutRecordingActive = isPlayingCutter,
-                    recordedCutStartMs = currentPos,
-                    recordedCutEndMs = null,
-                    cutFeedbackMessage = null
-                )
-            }
-        } else {
-            _cutter.update {
-                it.copy(
-                    isCutRecordingArmed = false,
-                    isCutRecordingActive = false,
-                    recordedCutStartMs = null,
-                    recordedCutEndMs = null,
-                    cutFeedbackMessage = null
-                )
-            }
+        val hasPendingRecordedRange = cur.recordedCutStartMs != null && cur.recordedCutEndMs != null
+        if (cur.isCutRecordingActive || hasPendingRecordedRange) {
+            calculateAndCut()
+            return
+        }
+
+        _cutter.update {
+            it.copy(
+                isCutRecordingArmed = true,
+                isCutRecordingActive = true,
+                recordedCutStartMs = currentPos,
+                recordedCutEndMs = null,
+                cutFeedbackMessage = null
+            )
+        }
+        if (!isPlayingCutter) {
+            player.playUriFrom(
+                context = appContext,
+                sourceId = cutterSourceId,
+                title = track.displayName,
+                uri = track.uri,
+                positionMs = currentPos
+            )
+        }
+    }
+
+    fun cancelCutRecording() {
+        _cutter.update {
+            it.copy(
+                isCutRecordingArmed = false,
+                isCutRecordingActive = false,
+                recordedCutStartMs = null,
+                recordedCutEndMs = null,
+                cutFeedbackMessage = null
+            )
         }
     }
 
@@ -372,13 +387,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _cutter.update {
                     it.copy(
                         isCutRecordingActive = true,
-                        recordedCutStartMs = startPos,
+                        recordedCutStartMs = it.recordedCutStartMs ?: startPos,
                         recordedCutEndMs = null,
                         cutFeedbackMessage = null
                     )
                 }
             }
-            wasCutterPlaying = true
             player.playUriFrom(
                 context = appContext,
                 sourceId = cutterSourceId,
