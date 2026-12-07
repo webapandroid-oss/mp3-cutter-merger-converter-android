@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,22 +37,44 @@ namespace {
 [[maybe_unused]] constexpr int BITRATE_MODE_CBR = 2;
 
 thread_local std::string g_conv_last_error;
+thread_local int g_conv_last_pct = -1;
+thread_local std::string g_conv_last_stage;
+thread_local std::chrono::steady_clock::time_point g_conv_last_progress_tp{};
 
 void setConvError(const std::string& msg) {
     g_conv_last_error = msg;
     LOGE("%s", msg.c_str());
 }
 
+[[maybe_unused]] void resetConvProgressThrottle() {
+    g_conv_last_pct = -1;
+    g_conv_last_stage.clear();
+    g_conv_last_progress_tp = std::chrono::steady_clock::time_point{};
+}
+
 [[maybe_unused]] void reportProgress(JNIEnv* env, jobject listener, float progress, const char* stage) {
     if (!listener) return;
+    float clamped = std::max(0.0f, std::min(1.0f, progress));
+    int pct = static_cast<int>(clamped * 100.0f + 0.5f);
+    std::string stageStr = stage ? stage : "";
+    auto now = std::chrono::steady_clock::now();
+    bool boundary = (clamped <= 0.0f || clamped >= 1.0f);
+    bool stageChanged = (stageStr != g_conv_last_stage);
+    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_conv_last_progress_tp).count();
+    if (!boundary && !stageChanged && (pct == g_conv_last_pct || elapsedMs < 150)) {
+        return;
+    }
+
     jclass cls = env->GetObjectClass(listener);
     if (!cls) return;
     jmethodID mid = env->GetMethodID(cls, "onProgress", "(FLjava/lang/String;)V");
     if (mid) {
-        jstring jStage = env->NewStringUTF(stage ? stage : "");
-        float clamped = std::max(0.0f, std::min(1.0f, progress));
+        jstring jStage = env->NewStringUTF(stageStr.c_str());
         env->CallVoidMethod(listener, mid, clamped, jStage);
         if (jStage) env->DeleteLocalRef(jStage);
+        g_conv_last_pct = pct;
+        g_conv_last_stage = std::move(stageStr);
+        g_conv_last_progress_tp = now;
     }
     env->DeleteLocalRef(cls);
 }
@@ -248,6 +271,7 @@ int convertAudioInternal(
     jobject listener
 ) {
     g_conv_last_error.clear();
+    resetConvProgressThrottle();
     reportProgress(env, listener, 0.03f, "Opening audio source (FFmpeg 6.1.0)...");
 
     FormatInputGuard inGuard;
@@ -774,6 +798,7 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeDecodeToPcmFile(
 ) {
 #if FFMPEG_CONVERTER_ENABLED
     g_conv_last_error.clear();
+    resetConvProgressThrottle();
     const std::string inputPath = jstringToStdString(env, jInputPath);
     const std::string outputPcmPath = jstringToStdString(env, jOutputPcmPath);
 

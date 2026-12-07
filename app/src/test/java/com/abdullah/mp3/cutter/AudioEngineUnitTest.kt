@@ -89,6 +89,88 @@ class AudioEngineUnitTest {
     }
 
     @Test
+    fun `streaming mp3 engine handles multi-chunk files across 64KB windows with ID3 tags`() {
+        val tempDir = createTempDirectory(prefix = "mp3_stream_test").toFile()
+        try {
+            val frame = buildValidMp3Frame() // 417 bytes (~26.12 ms)
+            val totalFrames = 400 // 166,800 bytes (> 2x 65,536-byte streaming windows), ~10,449 ms
+            val id3v2PayloadSize = 14
+            val id3v2Header = ByteArray(10 + id3v2PayloadSize).apply {
+                this[0] = 'I'.code.toByte()
+                this[1] = 'D'.code.toByte()
+                this[2] = '3'.code.toByte()
+                this[3] = 3
+                this[4] = 0
+                this[5] = 0
+                this[9] = id3v2PayloadSize.toByte()
+            }
+            val id3v1Tag = ByteArray(128).apply {
+                this[0] = 'T'.code.toByte()
+                this[1] = 'A'.code.toByte()
+                this[2] = 'G'.code.toByte()
+            }
+
+            val srcFile = File(tempDir, "large_source.mp3")
+            srcFile.outputStream().use { out ->
+                out.write(id3v2Header)
+                repeat(totalFrames) { out.write(frame) }
+                out.write(id3v1Tag)
+            }
+
+            val meta = Mp3FrameEngine.inspectMp3(srcFile)
+            assertNotNull(meta)
+            assertEquals(totalFrames, meta!!.frameCount)
+            assertEquals(44_100, meta.sampleRate)
+            assertEquals(128_000, meta.bitrateBps)
+
+            var cutCallbacks = 0
+            val cutFile = File(tempDir, "large_cut.mp3")
+            val cutMs = Mp3FrameEngine.cutMp3Lossless(srcFile, cutFile, 2_000L, 7_000L) {
+                cutCallbacks++
+            }
+            val cutMeta = Mp3FrameEngine.inspectMp3(cutFile)
+            assertNotNull(cutMeta)
+            assertTrue(cutMeta!!.frameCount in 185..198)
+            assertTrue(cutMs in 4_800L..5_200L)
+            assertTrue("Expected throttled progress callbacks, got $cutCallbacks", cutCallbacks <= 25)
+
+            val cleanFile = File(tempDir, "large_clean.mp3")
+            val cleanMs = Mp3FrameEngine.cutOutMp3Lossless(
+                inputFile = srcFile,
+                outputFile = cleanFile,
+                keepRangesMs = listOf(0L to 3_000L, 6_000L to 10_450L)
+            ) {}
+            val cleanMeta = Mp3FrameEngine.inspectMp3(cleanFile)
+            assertNotNull(cleanMeta)
+            assertTrue(cleanMeta!!.frameCount in 275..295)
+            assertTrue(cleanMs in 7_200L..7_700L)
+
+            val splitA = File(tempDir, "split_a.mp3")
+            val splitB = File(tempDir, "split_b.mp3")
+            val splitDurations = Mp3FrameEngine.splitMp3Lossless(
+                inputFile = srcFile,
+                rangesMs = listOf(0L to 4_000L, 4_000L to 8_000L),
+                outputFiles = listOf(splitA, splitB)
+            ) {}
+            assertEquals(2, splitDurations.size)
+            val splitAMeta = Mp3FrameEngine.inspectMp3(splitA)
+            val splitBMeta = Mp3FrameEngine.inspectMp3(splitB)
+            assertNotNull(splitAMeta)
+            assertNotNull(splitBMeta)
+            assertTrue(splitAMeta!!.frameCount in 148..158)
+            assertTrue(splitBMeta!!.frameCount in 148..158)
+
+            val mergedFile = File(tempDir, "large_merged.mp3")
+            Mp3FrameEngine.mergeMp3Lossless(listOf(srcFile, srcFile), mergedFile) {}
+            val mergedMeta = Mp3FrameEngine.inspectMp3(mergedFile)
+            assertNotNull(mergedMeta)
+            assertEquals(totalFrames * 2, mergedMeta!!.frameCount)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `mergeCutSegments and computeKeptRangesAfterCuts remove unwanted ranges cleanly`() {
         val cuts = listOf(
             RecordedSplitSegment(25_000L, 32_000L),

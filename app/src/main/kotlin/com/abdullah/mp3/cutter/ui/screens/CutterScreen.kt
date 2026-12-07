@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abdullah.mp3.cutter.audio.NativeAudioBridge
 import com.abdullah.mp3.cutter.audio.PlayerState
 import com.abdullah.mp3.cutter.model.BitrateOption
@@ -79,6 +80,7 @@ fun CutterScreen(
     viewModel: StudioViewModel,
     modifier: Modifier = Modifier
 ) {
+    val encoderAvailability by viewModel.encoderAvailability.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -438,7 +440,7 @@ fun CutterScreen(
                                 }
                                 add(OutputFormat.M4A_AAC)
                                 add(OutputFormat.WAV_PCM)
-                                if (viewModel.encoderAvailability[OutputFormat.OGG_OPUS] == true) {
+                                if (encoderAvailability[OutputFormat.OGG_OPUS] == true) {
                                     add(OutputFormat.OGG_OPUS)
                                 }
                             }

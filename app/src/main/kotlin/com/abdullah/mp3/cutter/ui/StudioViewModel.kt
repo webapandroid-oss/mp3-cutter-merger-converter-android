@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 data class CutterUiState(
     val track: AudioTrackInfo? = null,
@@ -125,15 +126,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _processing = MutableStateFlow<ProcessingState>(ProcessingState.Idle)
     val processing: StateFlow<ProcessingState> = _processing.asStateFlow()
 
-    val encoderAvailability: Map<OutputFormat, Boolean> = OutputFormat.entries.associateWith {
-        AudioCodecEngine.isEncoderAvailable(it)
-    }
+    private val _encoderAvailability = MutableStateFlow(
+        OutputFormat.entries.associateWith {
+            it == OutputFormat.MP3 || it == OutputFormat.WAV_PCM || it == OutputFormat.M4A_AAC
+        }
+    )
+    val encoderAvailability: StateFlow<Map<OutputFormat, Boolean>> = _encoderAvailability.asStateFlow()
 
     private var wasSplitterPlaying = false
     private var wasCutterPlaying = false
 
+    private var lastProgressPct: Int = -1
+    private var lastProgressStage: String = ""
+    private var lastProgressTimeMs: Long = 0L
+    private val progressThrottleLock = Any()
+
     init {
         refreshExports()
+        viewModelScope.launch(Dispatchers.Default) {
+            _encoderAvailability.value = AudioCodecEngine.getEncoderAvailabilityMap()
+        }
         viewModelScope.launch {
             player.state.collect { pState ->
                 // Splitter live slider sync
@@ -213,8 +225,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun resetProgressThrottle() {
+        synchronized(progressThrottleLock) {
+            lastProgressPct = -1
+            lastProgressStage = ""
+            lastProgressTimeMs = 0L
+        }
+    }
+
+    private fun emitProcessingProgress(progress: Float, stage: String) {
+        val clamped = progress.coerceIn(0f, 1f)
+        val pct = (clamped * 100f).roundToInt()
+        val now = System.currentTimeMillis()
+        val shouldEmit = synchronized(progressThrottleLock) {
+            val boundary = clamped <= 0f || clamped >= 1f
+            val stageChanged = stage != lastProgressStage
+            if (!boundary && !stageChanged && (pct == lastProgressPct || now - lastProgressTimeMs < 150L)) {
+                false
+            } else {
+                lastProgressPct = pct
+                lastProgressStage = stage
+                lastProgressTimeMs = now
+                true
+            }
+        }
+        if (shouldEmit) {
+            _processing.value = ProcessingState.Running(clamped, stage)
+        }
+    }
+
     fun refreshExports() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _exports.value = repository.loadAll()
         }
     }
@@ -225,7 +266,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Cutter Actions (Record-Based Cutting) ---
     fun loadCutterTrack(uri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _cutter.update { it.copy(isLoadingTrack = true) }
             runCatching {
                 AudioCodecEngine.inspectTrack(appContext, uri)
@@ -491,8 +532,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val keepRanges = state.computeKeptRanges()
         if (keepRanges.isEmpty()) return
         player.stop()
-        viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Cutting selected audio...")
+        resetProgressThrottle()
+        viewModelScope.launch(Dispatchers.IO) {
+            emitProcessingProgress(0f, "Cutting selected audio...")
             runCatching {
                 AudioCodecEngine.cutKeepingRanges(
                     context = appContext,
@@ -505,7 +547,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     volumeGain = state.volumeGain,
                     outputBaseName = state.outputName.ifBlank { "cut_audio" }
                 ) { p, stage ->
-                    _processing.value = ProcessingState.Running(p, stage)
+                    emitProcessingProgress(p, stage)
                 }
             }.onSuccess { exported ->
                 _exports.value = repository.addExports(listOf(exported))
@@ -522,7 +564,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // --- Merger Actions ---
     fun addMergerTracks(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _merger.update { it.copy(isLoadingTracks = true) }
             val loaded = mutableListOf<AudioTrackInfo>()
             for (uri in uris) {
@@ -584,8 +626,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val state = _merger.value
         if (state.tracks.size < 2) return
         player.stop()
-        viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Initializing track merger...")
+        resetProgressThrottle()
+        viewModelScope.launch(Dispatchers.IO) {
+            emitProcessingProgress(0f, "Initializing track merger...")
             runCatching {
                 AudioCodecEngine.mergeAudio(
                     context = appContext,
@@ -595,7 +638,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     crossfadeMs = state.crossfadeMs,
                     outputBaseName = state.outputName.ifBlank { "merged_audio" }
                 ) { p, stage ->
-                    _processing.value = ProcessingState.Running(p, stage)
+                    emitProcessingProgress(p, stage)
                 }
             }.onSuccess { exported ->
                 _exports.value = repository.addExports(listOf(exported))
@@ -611,7 +654,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Splitter Actions (Single Smart Split Only) ---
     fun loadSplitterTrack(uri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _splitter.update { it.copy(isLoadingTrack = true) }
             runCatching { AudioCodecEngine.inspectTrack(appContext, uri) }
                 .onSuccess { info ->
@@ -823,8 +866,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val track = state.track ?: return
         val seg = state.splitSegment ?: return
         player.stop()
-        viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Saving split clip...")
+        resetProgressThrottle()
+        viewModelScope.launch(Dispatchers.IO) {
+            emitProcessingProgress(0f, "Saving split clip...")
             runCatching {
                 AudioCodecEngine.splitAudio(
                     context = appContext,
@@ -834,7 +878,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     bitrateBps = state.bitrate.bps,
                     outputPrefix = state.outputPrefix.ifBlank { "split_clip" }
                 ) { p, stage ->
-                    _processing.value = ProcessingState.Running(p, stage)
+                    emitProcessingProgress(p, stage)
                 }
             }.onSuccess { outputs ->
                 _exports.value = repository.addExports(outputs)
@@ -851,7 +895,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Converter Actions ---
     fun loadConverterTrack(uri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _converter.update { it.copy(isLoadingTrack = true) }
             runCatching { AudioCodecEngine.inspectTrack(appContext, uri) }
                 .onSuccess { info ->
@@ -1036,8 +1080,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val state = _converter.value
         val track = state.track ?: return
         player.stop()
-        viewModelScope.launch {
-            _processing.value = ProcessingState.Running(0f, "Initializing format converter...")
+        resetProgressThrottle()
+        viewModelScope.launch(Dispatchers.IO) {
+            emitProcessingProgress(0f, "Initializing format converter...")
             runCatching {
                 val parsedInput = state.bitrateInputText.toIntOrNull()
                 val targetBitrateKbps = if (state.targetFormat == OutputFormat.MP3) {
@@ -1065,7 +1110,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     bitrateMode = state.mp3BitrateMode,
                     vbrQuality = state.vbrQuality
                 ) { p, stage ->
-                    _processing.value = ProcessingState.Running(p, stage)
+                    emitProcessingProgress(p, stage)
                 }
             }.onSuccess { exported ->
                 _exports.value = repository.addExports(listOf(exported))
@@ -1107,7 +1152,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (player.state.value.activeSourceId == item.id) {
             player.stop()
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _exports.value = repository.deleteExport(item)
         }
     }
@@ -1129,19 +1174,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveCopyToUri(item: ExportedAudio, destUri: Uri) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val src = File(item.internalFilePath)
-                if (!src.exists()) return@withContext
-                appContext.contentResolver.openOutputStream(destUri)?.use { out ->
-                    src.inputStream().use { it.copyTo(out) }
-                }
+        viewModelScope.launch(Dispatchers.IO) {
+            val src = File(item.internalFilePath)
+            if (!src.exists()) return@launch
+            appContext.contentResolver.openOutputStream(destUri)?.use { out ->
+                src.inputStream().use { it.copyTo(out, 65_536) }
             }
         }
     }
 
     override fun onCleared() {
-        player.stop()
+        player.close()
         super.onCleared()
     }
 }

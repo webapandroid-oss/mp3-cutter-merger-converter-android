@@ -40,11 +40,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abdullah.mp3.cutter.audio.NativeAudioBridge
 import com.abdullah.mp3.cutter.audio.PlayerState
 import com.abdullah.mp3.cutter.model.BitrateOption
@@ -65,6 +67,7 @@ fun MergerScreen(
     viewModel: StudioViewModel,
     modifier: Modifier = Modifier
 ) {
+    val encoderAvailability by viewModel.encoderAvailability.collectAsStateWithLifecycle()
     val multiPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -252,7 +255,7 @@ fun MergerScreen(
                                 }
                                 add(OutputFormat.M4A_AAC)
                                 add(OutputFormat.WAV_PCM)
-                                if (viewModel.encoderAvailability[OutputFormat.OGG_OPUS] == true) {
+                                if (encoderAvailability[OutputFormat.OGG_OPUS] == true) {
                                     add(OutputFormat.OGG_OPUS)
                                 }
                             }

@@ -4,14 +4,16 @@ import android.content.Context
 import android.media.MediaPlayer
 import android.net.Uri
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.Executors
+import kotlin.math.abs
 
 data class PlayerState(
     val activeSourceId: String? = null,
@@ -22,6 +24,14 @@ data class PlayerState(
 )
 
 class AudioPreviewPlayer(private val scope: CoroutineScope) {
+
+    private val playerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AudioPreviewPlayerThread").apply {
+            isDaemon = true
+        }
+    }
+    private val playerDispatcher = playerExecutor.asCoroutineDispatcher()
+
     private var mediaPlayer: MediaPlayer? = null
     private var tickerJob: Job? = null
     private var rangeEndMs: Long = Long.MAX_VALUE
@@ -29,6 +39,14 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
+
+    private fun updateState(transform: (PlayerState) -> PlayerState) {
+        val current = _state.value
+        val updated = transform(current)
+        if (updated != current) {
+            _state.value = updated
+        }
+    }
 
     fun playUri(
         context: Context,
@@ -39,26 +57,28 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         endMs: Long = Long.MAX_VALUE,
         skipRanges: List<Pair<Long, Long>> = emptyList()
     ) {
-        if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
-            if (_state.value.isPlaying) {
-                pause()
-                return
-            } else {
-                resume(startMs, endMs, skipRanges)
-                return
+        val appContext = context.applicationContext
+        scope.launch(playerDispatcher) {
+            if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
+                if (_state.value.isPlaying) {
+                    pauseInternal()
+                } else {
+                    resumeInternal(startMs, endMs, skipRanges)
+                }
+                return@launch
             }
-        }
-        stop()
-        try {
-            val mp = MediaPlayer().apply {
-                setDataSource(context, uri)
-                prepare()
-                if (startMs > 0L) seekTo(startMs.toInt())
-                start()
+            stopInternal()
+            try {
+                val mp = MediaPlayer().apply {
+                    setDataSource(appContext, uri)
+                    prepare()
+                    if (startMs > 0L) seekTo(startMs.toInt())
+                    start()
+                }
+                attachPlayerInternal(mp, sourceId, title, startMs, endMs, skipRanges)
+            } catch (_: Exception) {
+                stopInternal()
             }
-            attachPlayer(mp, sourceId, title, startMs, endMs, skipRanges)
-        } catch (_: Exception) {
-            stop()
         }
     }
 
@@ -71,34 +91,40 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         endMs: Long = Long.MAX_VALUE,
         skipRanges: List<Pair<Long, Long>> = emptyList()
     ) {
+        val appContext = context.applicationContext
         val safePos = positionMs.coerceAtLeast(0L)
-        if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
-            val mp = mediaPlayer ?: return
-            if (mp.isPlaying) {
-                pause()
-                return
+        scope.launch(playerDispatcher) {
+            if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
+                val mp = mediaPlayer ?: return@launch
+                if (mp.isPlaying) {
+                    pauseInternal()
+                    return@launch
+                }
+                val dur = mp.duration.toLong().coerceAtLeast(0L)
+                val clamped = if (dur > 0L) safePos.coerceIn(0L, dur) else safePos
+                if (abs(mp.currentPosition.toLong() - clamped) > 150L) {
+                    mp.seekTo(clamped.toInt())
+                }
+                rangeEndMs = endMs
+                skipRangesMs = skipRanges
+                mp.start()
+                updateState { it.copy(isPlaying = true, positionMs = clamped) }
+                startTickerInternal()
+                return@launch
             }
-            val dur = mp.duration.toLong().coerceAtLeast(0L)
-            val clamped = if (dur > 0L) safePos.coerceIn(0L, dur) else safePos
-            if (kotlin.math.abs(mp.currentPosition.toLong() - clamped) > 150L) {
-                mp.seekTo(clamped.toInt())
+            stopInternal()
+            try {
+                val mp = MediaPlayer().apply {
+                    setDataSource(appContext, uri)
+                    prepare()
+                    if (safePos > 0L) seekTo(safePos.toInt())
+                    start()
+                }
+                attachPlayerInternal(mp, sourceId, title, safePos, endMs, skipRanges)
+            } catch (_: Exception) {
+                stopInternal()
             }
-            rangeEndMs = endMs
-            skipRangesMs = skipRanges
-            mp.start()
-            _state.value = _state.value.copy(isPlaying = true, positionMs = clamped)
-            startTicker()
-            return
         }
-        playUri(
-            context = context,
-            sourceId = sourceId,
-            title = title,
-            uri = uri,
-            startMs = safePos,
-            endMs = endMs,
-            skipRanges = skipRanges
-        )
     }
 
     fun playFile(
@@ -108,30 +134,31 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         startMs: Long = 0L,
         endMs: Long = Long.MAX_VALUE
     ) {
-        if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
-            if (_state.value.isPlaying) {
-                pause()
-                return
-            } else {
-                resume(startMs, endMs, emptyList())
-                return
+        scope.launch(playerDispatcher) {
+            if (_state.value.activeSourceId == sourceId && mediaPlayer != null) {
+                if (_state.value.isPlaying) {
+                    pauseInternal()
+                } else {
+                    resumeInternal(startMs, endMs, emptyList())
+                }
+                return@launch
             }
-        }
-        stop()
-        try {
-            val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
-                prepare()
-                if (startMs > 0L) seekTo(startMs.toInt())
-                start()
+            stopInternal()
+            try {
+                val mp = MediaPlayer().apply {
+                    setDataSource(file.absolutePath)
+                    prepare()
+                    if (startMs > 0L) seekTo(startMs.toInt())
+                    start()
+                }
+                attachPlayerInternal(mp, sourceId, title, startMs, endMs, emptyList())
+            } catch (_: Exception) {
+                stopInternal()
             }
-            attachPlayer(mp, sourceId, title, startMs, endMs, emptyList())
-        } catch (_: Exception) {
-            stop()
         }
     }
 
-    private fun attachPlayer(
+    private fun attachPlayerInternal(
         mp: MediaPlayer,
         sourceId: String,
         title: String,
@@ -142,21 +169,28 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         rangeEndMs = endMs
         skipRangesMs = skipRanges
         mediaPlayer = mp
-        mp.setOnCompletionListener {
-            _state.value = _state.value.copy(isPlaying = false, positionMs = 0L)
-            tickerJob?.cancel()
+        mp.setOnCompletionListener { completedPlayer ->
+            scope.launch(playerDispatcher) {
+                if (mediaPlayer === completedPlayer) {
+                    tickerJob?.cancel()
+                    updateState { it.copy(isPlaying = false, positionMs = 0L) }
+                }
+            }
         }
-        _state.value = PlayerState(
-            activeSourceId = sourceId,
-            activeTitle = title,
-            isPlaying = true,
-            positionMs = startMs,
-            durationMs = mp.duration.toLong()
-        )
-        startTicker()
+        val dur = runCatching { mp.duration.toLong().coerceAtLeast(0L) }.getOrDefault(0L)
+        updateState {
+            PlayerState(
+                activeSourceId = sourceId,
+                activeTitle = title,
+                isPlaying = true,
+                positionMs = startMs,
+                durationMs = dur
+            )
+        }
+        startTickerInternal()
     }
 
-    private fun resume(
+    private fun resumeInternal(
         startMs: Long,
         endMs: Long,
         skipRanges: List<Pair<Long, Long>>
@@ -164,42 +198,62 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         val mp = mediaPlayer ?: return
         rangeEndMs = endMs
         skipRangesMs = skipRanges
-        val current = mp.currentPosition.toLong()
+        val current = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
         if (current < startMs || current >= endMs) {
             mp.seekTo(startMs.toInt())
         }
         mp.start()
-        _state.value = _state.value.copy(isPlaying = true)
-        startTicker()
+        updateState { it.copy(isPlaying = true) }
+        startTickerInternal()
     }
 
     fun resumeCurrent() {
-        val mp = mediaPlayer ?: return
-        if (!mp.isPlaying) {
-            mp.start()
-            _state.value = _state.value.copy(isPlaying = true)
-            startTicker()
+        scope.launch(playerDispatcher) {
+            val mp = mediaPlayer ?: return@launch
+            if (!mp.isPlaying) {
+                mp.start()
+                updateState { it.copy(isPlaying = true) }
+                startTickerInternal()
+            }
         }
     }
 
     fun pause() {
-        mediaPlayer?.let { mp ->
-            if (mp.isPlaying) mp.pause()
+        scope.launch(playerDispatcher) {
+            pauseInternal()
+        }
+    }
+
+    private fun pauseInternal() {
+        runCatching {
+            mediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.pause()
+            }
         }
         tickerJob?.cancel()
-        _state.value = _state.value.copy(isPlaying = false)
+        updateState { it.copy(isPlaying = false) }
     }
 
     fun seekTo(ms: Long) {
-        mediaPlayer?.let { mp ->
-            val clamped = ms.coerceIn(0L, mp.duration.toLong())
-            mp.seekTo(clamped.toInt())
-            _state.value = _state.value.copy(positionMs = clamped)
+        scope.launch(playerDispatcher) {
+            mediaPlayer?.let { mp ->
+                val dur = runCatching { mp.duration.toLong().coerceAtLeast(0L) }.getOrDefault(0L)
+                val clamped = ms.coerceIn(0L, dur)
+                runCatching { mp.seekTo(clamped.toInt()) }
+                updateState { it.copy(positionMs = clamped) }
+            }
         }
     }
 
     fun stop() {
+        scope.launch(playerDispatcher) {
+            stopInternal()
+        }
+    }
+
+    private fun stopInternal() {
         tickerJob?.cancel()
+        tickerJob = null
         runCatching {
             mediaPlayer?.stop()
             mediaPlayer?.release()
@@ -207,42 +261,60 @@ class AudioPreviewPlayer(private val scope: CoroutineScope) {
         mediaPlayer = null
         rangeEndMs = Long.MAX_VALUE
         skipRangesMs = emptyList()
-        _state.value = PlayerState()
+        updateState { PlayerState() }
     }
 
-    private fun startTicker() {
+    fun close() {
         tickerJob?.cancel()
-        tickerJob = scope.launch(Dispatchers.Main) {
+        tickerJob = null
+        runCatching {
+            playerExecutor.execute {
+                runCatching {
+                    mediaPlayer?.stop()
+                    mediaPlayer?.release()
+                }
+                mediaPlayer = null
+            }
+            playerExecutor.shutdown()
+        }
+    }
+
+    private fun startTickerInternal() {
+        tickerJob?.cancel()
+        tickerJob = scope.launch(playerDispatcher) {
             while (true) {
                 val mp = mediaPlayer ?: break
-                var pos = mp.currentPosition.toLong()
-                val dur = mp.duration.toLong().coerceAtLeast(0L)
+                var pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                val dur = runCatching { mp.duration.toLong().coerceAtLeast(0L) }.getOrDefault(0L)
 
                 if (skipRangesMs.isNotEmpty()) {
                     val skipped = skipRangesMs.firstOrNull { (s, e) -> pos >= s && pos < e }
                     if (skipped != null) {
                         if (dur > 0L && skipped.second >= dur - 100L) {
-                            mp.pause()
-                            _state.value = _state.value.copy(isPlaying = false, positionMs = skipped.first)
+                            runCatching { mp.pause() }
+                            updateState { it.copy(isPlaying = false, positionMs = skipped.first) }
                             break
                         }
-                        mp.seekTo(skipped.second.toInt())
+                        runCatching { mp.seekTo(skipped.second.toInt()) }
                         pos = skipped.second
                     }
                 }
 
                 if (pos >= rangeEndMs) {
-                    mp.pause()
-                    _state.value = _state.value.copy(isPlaying = false, positionMs = rangeEndMs)
+                    runCatching { mp.pause() }
+                    updateState { it.copy(isPlaying = false, positionMs = rangeEndMs) }
                     break
                 }
-                _state.value = _state.value.copy(
-                    isPlaying = mp.isPlaying,
-                    positionMs = pos,
-                    durationMs = dur
-                )
-                if (!mp.isPlaying) break
-                delay(40L)
+                val playingNow = runCatching { mp.isPlaying }.getOrDefault(false)
+                updateState {
+                    it.copy(
+                        isPlaying = playingNow,
+                        positionMs = pos,
+                        durationMs = dur
+                    )
+                }
+                if (!playingNow) break
+                delay(80L)
             }
         }
     }

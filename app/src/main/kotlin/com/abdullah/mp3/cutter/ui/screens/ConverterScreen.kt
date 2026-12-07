@@ -37,12 +37,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abdullah.mp3.cutter.audio.PlayerState
 import com.abdullah.mp3.cutter.model.Mp3BitrateMode
 import com.abdullah.mp3.cutter.model.Mp3EncodingSpecs
@@ -68,6 +70,7 @@ fun ConverterScreen(
     viewModel: StudioViewModel,
     modifier: Modifier = Modifier
 ) {
+    val encoderAvailability by viewModel.encoderAvailability.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -160,7 +163,7 @@ fun ConverterScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutputFormat.converterTargets().forEach { fmt ->
-                            val supported = viewModel.encoderAvailability[fmt] == true
+                            val supported = encoderAvailability[fmt] == true
                             val isSelected = state.targetFormat == fmt
                             Surface(
                                 modifier = Modifier
@@ -233,7 +236,7 @@ fun ConverterScreen(
                     Spacer(Modifier.height(10.dp))
 
                     val selectedFmt = state.targetFormat
-                    val selectedSupported = viewModel.encoderAvailability[selectedFmt] == true
+                    val selectedSupported = encoderAvailability[selectedFmt] == true
                     Surface(
                         color = StudioMint.copy(alpha = 0.10f),
                         shape = RoundedCornerShape(16.dp),

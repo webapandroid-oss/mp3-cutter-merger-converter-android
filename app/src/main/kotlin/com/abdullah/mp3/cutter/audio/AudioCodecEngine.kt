@@ -13,6 +13,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.abdullah.mp3.cutter.model.AudioTrackInfo
@@ -43,6 +44,72 @@ import kotlin.math.sqrt
 object AudioCodecEngine {
 
     private const val TIMEOUT_US = 10_000L
+    private const val PROGRESS_THROTTLE_MS = 150L
+    private const val IO_BUFFER_SIZE = 65_536
+
+    private class ProgressThrottler(
+        private val delegate: (Float, String) -> Unit
+    ) {
+        private var lastPct: Int = -1
+        private var lastStage: String = ""
+        private var lastTimeMs: Long = 0L
+
+        @Synchronized
+        fun report(progress: Float, stage: String) {
+            val clamped = progress.coerceIn(0f, 1f)
+            val pct = (clamped * 100f).roundToInt()
+            val now = System.currentTimeMillis()
+            val boundary = clamped <= 0f || clamped >= 1f
+            val stageChanged = stage != lastStage
+            if (!boundary && !stageChanged && (pct == lastPct || now - lastTimeMs < PROGRESS_THROTTLE_MS)) {
+                return
+            }
+            lastPct = pct
+            lastStage = stage
+            lastTimeMs = now
+            delegate(clamped, stage)
+        }
+    }
+
+    private suspend fun <T> withBackgroundAudio(block: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            val tid = runCatching { Process.myTid() }.getOrNull()
+            val prevPriority = if (tid != null) runCatching { Process.getThreadPriority(tid) }.getOrNull() else null
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            try {
+                block()
+            } finally {
+                if (prevPriority != null) {
+                    runCatching { Process.setThreadPriority(prevPriority) }
+                }
+            }
+        }
+
+    suspend fun getEncoderAvailabilityMap(): Map<OutputFormat, Boolean> = withContext(Dispatchers.Default) {
+        val codecInfos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+            .getOrDefault(emptyArray())
+        fun hasMime(mime: String): Boolean = codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        }
+        OutputFormat.entries.associateWith { format ->
+            when {
+                Build.VERSION.SDK_INT < format.minApiLevel -> false
+                format == OutputFormat.AMRNB || format == OutputFormat.AMRWB -> hasMime(format.codecMime)
+                NativeAudioBridge.isConverterFfmpegReady -> true
+                else -> when (format) {
+                    OutputFormat.WAV_PCM,
+                    OutputFormat.MP3 -> true
+                    OutputFormat.M4A_AAC,
+                    OutputFormat.M4B_AAC,
+                    OutputFormat.M4C_AAC,
+                    OutputFormat.M4D_AAC,
+                    OutputFormat.MP4_AAC -> hasMime(format.codecMime)
+                    OutputFormat.OGG_OPUS -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMime(format.codecMime)
+                    else -> false
+                }
+            }
+        }
+    }
 
     fun isEncoderAvailable(format: OutputFormat): Boolean {
         if (Build.VERSION.SDK_INT < format.minApiLevel) return false
@@ -70,7 +137,7 @@ object AudioCodecEngine {
         }
     }
 
-    suspend fun inspectTrack(context: Context, uri: Uri): AudioTrackInfo = withContext(Dispatchers.IO) {
+    suspend fun inspectTrack(context: Context, uri: Uri): AudioTrackInfo = withBackgroundAudio {
         var displayName = "audio_track.mp3"
         var sizeBytes = 0L
 
@@ -316,7 +383,8 @@ object AudioCodecEngine {
         volumeGain: Float,
         outputBaseName: String,
         onProgress: (Float, String) -> Unit
-    ): ExportedAudio = withContext(Dispatchers.IO) {
+    ): ExportedAudio = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
         val safeStart = startMs.coerceIn(0L, track.durationMs)
         val safeEnd = endMs.coerceIn(safeStart + 200L, max(track.durationMs, safeStart + 200L))
         val cleanName = sanitizeFileName(outputBaseName) + "." + outputFormat.extension
@@ -324,7 +392,7 @@ object AudioCodecEngine {
 
         try {
             if (outputFormat == OutputFormat.MP3 && NativeAudioBridge.isCoreFfmpegReady) {
-                onProgress(0.05f, "Trimming MP3 via libffmpeg.so (FFmpeg 6.1.2)...")
+                throttledProgress(0.05f, "Trimming MP3 via libffmpeg.so (FFmpeg 6.1.2)...")
                 val srcExt = track.extension.ifBlank { "mp3" }
                 val tempIn = copyUriToTempFile(context, track.uri, "src_${System.currentTimeMillis()}.$srcExt")
                 try {
@@ -338,15 +406,15 @@ object AudioCodecEngine {
                         volumeGain = volumeGain,
                         bitrateKbps = (bitrateBps / 1000).coerceIn(32, 320),
                         listener = NativeProgressListener { p, stage ->
-                            onProgress(0.05f + p * 0.90f, stage.ifBlank { "Cutting MP3..." })
+                            throttledProgress(0.05f + p * 0.90f, stage.ifBlank { "Cutting MP3..." })
                         }
                     )
                     if (rc != 0) {
                         val errMsg = NativeAudioBridge.nativeGetCoreLastError().ifBlank { "FFmpeg error $rc" }
                         throw IllegalStateException(errMsg)
                     }
-                    onProgress(0.96f, "Saving to device library...")
-                    return@withContext saveExportedFile(
+                    throttledProgress(0.96f, "Saving to device library...")
+                    return@withBackgroundAudio saveExportedFile(
                         context = context,
                         sourceFile = tempOut,
                         fileName = cleanName,
@@ -368,11 +436,11 @@ object AudioCodecEngine {
 
             val exportedDurationMs: Long
             if (useLosslessMp3) {
-                onProgress(0.1f, "Copying MP3 audio frames losslessly...")
+                throttledProgress(0.1f, "Copying MP3 audio frames losslessly...")
                 val tempIn = copyUriToTempFile(context, track.uri, "src_${System.currentTimeMillis()}.mp3")
                 try {
                     exportedDurationMs = Mp3FrameEngine.cutMp3Lossless(tempIn, tempOut, safeStart, safeEnd) { p ->
-                        onProgress(0.1f + p * 0.8f, "Cutting MP3 frames...")
+                        throttledProgress(0.1f + p * 0.8f, "Cutting MP3 frames...")
                     }
                 } finally {
                     tempIn.delete()
@@ -381,7 +449,7 @@ object AudioCodecEngine {
                 val targetFormat = if (outputFormat == OutputFormat.MP3) OutputFormat.M4A_AAC else outputFormat
                 val pcmFile = File(context.cacheDir, "pcm_${System.currentTimeMillis()}.raw")
                 try {
-                    onProgress(0.05f, "Decoding audio stream...")
+                    throttledProgress(0.05f, "Decoding audio stream...")
                     val decoded = decodeUriToPcmFile(
                         context = context,
                         uri = track.uri,
@@ -391,11 +459,11 @@ object AudioCodecEngine {
                         targetChannels = track.channelCount.coerceIn(1, 2),
                         outPcmFile = pcmFile
                     ) { p ->
-                        onProgress(0.05f + p * 0.45f, "Decoding segment...")
+                        throttledProgress(0.05f + p * 0.45f, "Decoding segment...")
                     }
 
                     if (fadeInMs > 0L || fadeOutMs > 0L || abs(volumeGain - 1f) >= 0.02f) {
-                        onProgress(0.52f, "Applying fade & volume mastering...")
+                        throttledProgress(0.52f, "Applying fade & volume mastering...")
                         applyEffectsToPcmInPlace(
                             pcmFile = pcmFile,
                             sampleRate = decoded.sampleRate,
@@ -406,7 +474,7 @@ object AudioCodecEngine {
                         )
                     }
 
-                    onProgress(0.60f, "Encoding to ${targetFormat.displayName}...")
+                    throttledProgress(0.60f, "Encoding to ${targetFormat.displayName}...")
                     encodePcmFile(
                         pcmFile = pcmFile,
                         outFile = tempOut,
@@ -415,7 +483,7 @@ object AudioCodecEngine {
                         bitrateBps = bitrateBps,
                         format = targetFormat
                     ) { p ->
-                        onProgress(0.60f + p * 0.35f, "Encoding ${targetFormat.displayName}...")
+                        throttledProgress(0.60f + p * 0.35f, "Encoding ${targetFormat.displayName}...")
                     }
                     exportedDurationMs = decoded.durationMs
                 } finally {
@@ -423,8 +491,8 @@ object AudioCodecEngine {
                 }
 
                 val finalName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension
-                onProgress(0.96f, "Saving to device library...")
-                return@withContext saveExportedFile(
+                throttledProgress(0.96f, "Saving to device library...")
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = finalName,
@@ -435,7 +503,7 @@ object AudioCodecEngine {
                 )
             }
 
-            onProgress(0.96f, "Saving to device library...")
+            throttledProgress(0.96f, "Saving to device library...")
             saveExportedFile(
                 context = context,
                 sourceFile = tempOut,
@@ -461,7 +529,8 @@ object AudioCodecEngine {
         volumeGain: Float,
         outputBaseName: String,
         onProgress: (Float, String) -> Unit
-    ): ExportedAudio = withContext(Dispatchers.IO) {
+    ): ExportedAudio = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
         val validRanges = keepRangesMs
             .map { (s, e) -> s.coerceIn(0L, track.durationMs) to e.coerceIn(0L, track.durationMs) }
             .filter { (s, e) -> e - s >= 200L }
@@ -469,7 +538,7 @@ object AudioCodecEngine {
         require(validRanges.isNotEmpty()) { "No remaining audio after cut." }
 
         if (validRanges.size == 1) {
-            return@withContext cutAudio(
+            return@withBackgroundAudio cutAudio(
                 context = context,
                 track = track,
                 startMs = validRanges[0].first,
@@ -480,7 +549,7 @@ object AudioCodecEngine {
                 fadeOutMs = fadeOutMs,
                 volumeGain = volumeGain,
                 outputBaseName = outputBaseName,
-                onProgress = onProgress
+                onProgress = throttledProgress
             )
         }
 
@@ -495,14 +564,14 @@ object AudioCodecEngine {
             }
             val tempOut = File(context.cacheDir, "cut_merged_${System.currentTimeMillis()}.mp3")
             try {
-                onProgress(0.08f, "Cutting unwanted sections via FFmpeg...")
+                throttledProgress(0.08f, "Cutting unwanted sections via FFmpeg...")
                 val splitRc = NativeAudioBridge.nativeSplitMp3(
                     inputPath = tempIn.absolutePath,
                     startMsList = validRanges.map { it.first }.toLongArray(),
                     endMsList = validRanges.map { it.second }.toLongArray(),
                     outputPaths = partFiles.map { it.absolutePath }.toTypedArray(),
                     listener = NativeProgressListener { p, _ ->
-                        onProgress(0.08f + p * 0.45f, "Removing selected audio...")
+                        throttledProgress(0.08f + p * 0.45f, "Removing selected audio...")
                     }
                 )
                 if (splitRc != 0) {
@@ -515,15 +584,15 @@ object AudioCodecEngine {
                     crossfadeMs = 0L,
                     bitrateKbps = (bitrateBps / 1000).coerceIn(32, 320),
                     listener = NativeProgressListener { p, _ ->
-                        onProgress(0.55f + p * 0.40f, "Joining clean audio...")
+                        throttledProgress(0.55f + p * 0.40f, "Joining clean audio...")
                     }
                 )
                 if (mergeRc != 0) {
                     val errMsg = NativeAudioBridge.nativeGetCoreLastError().ifBlank { "FFmpeg merge error $mergeRc" }
                     throw IllegalStateException(errMsg)
                 }
-                onProgress(0.97f, "Saving clean audio...")
-                return@withContext saveExportedFile(
+                throttledProgress(0.97f, "Saving clean audio...")
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = "$cleanBase.mp3",
@@ -549,12 +618,12 @@ object AudioCodecEngine {
             val tempIn = copyUriToTempFile(context, track.uri, "cut_src_${System.currentTimeMillis()}.mp3")
             val tempOut = File(context.cacheDir, "cut_out_${System.currentTimeMillis()}.mp3")
             try {
-                onProgress(0.1f, "Removing selected MP3 audio...")
+                throttledProgress(0.1f, "Removing selected MP3 audio...")
                 val exportedMs = Mp3FrameEngine.cutOutMp3Lossless(tempIn, tempOut, validRanges) { p ->
-                    onProgress(0.1f + p * 0.85f, "Joining clean MP3 frames...")
+                    throttledProgress(0.1f + p * 0.85f, "Joining clean MP3 frames...")
                 }
-                onProgress(0.97f, "Saving clean audio...")
-                return@withContext saveExportedFile(
+                throttledProgress(0.97f, "Saving clean audio...")
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = "$cleanBase.mp3",
@@ -579,7 +648,7 @@ object AudioCodecEngine {
                 val partPcm = File(context.cacheDir, "cut_part_${idx}_${System.currentTimeMillis()}.raw")
                 try {
                     val baseP = (idx.toFloat() / validRanges.size) * 0.55f
-                    onProgress(baseP, "Processing kept segment ${idx + 1}/${validRanges.size}...")
+                    throttledProgress(baseP, "Processing kept segment ${idx + 1}/${validRanges.size}...")
                     decodeUriToPcmFile(
                         context = context,
                         uri = track.uri,
@@ -589,8 +658,10 @@ object AudioCodecEngine {
                         targetChannels = targetChannels,
                         outPcmFile = partPcm
                     ) {}
-                    FileOutputStream(mergedPcm, true).use { out ->
-                        FileInputStream(partPcm).use { input -> input.copyTo(out) }
+                    BufferedOutputStream(FileOutputStream(mergedPcm, true), IO_BUFFER_SIZE).use { out ->
+                        BufferedInputStream(FileInputStream(partPcm), IO_BUFFER_SIZE).use { input ->
+                            input.copyTo(out, IO_BUFFER_SIZE)
+                        }
                     }
                 } finally {
                     partPcm.delete()
@@ -598,7 +669,7 @@ object AudioCodecEngine {
             }
 
             if (fadeInMs > 0L || fadeOutMs > 0L || abs(volumeGain - 1f) >= 0.02f) {
-                onProgress(0.58f, "Applying fade & volume...")
+                throttledProgress(0.58f, "Applying fade & volume...")
                 applyEffectsToPcmInPlace(
                     pcmFile = mergedPcm,
                     sampleRate = targetRate,
@@ -609,7 +680,7 @@ object AudioCodecEngine {
                 )
             }
 
-            onProgress(0.62f, "Encoding clean audio...")
+            throttledProgress(0.62f, "Encoding clean audio...")
             encodePcmFile(
                 pcmFile = mergedPcm,
                 outFile = tempOut,
@@ -618,12 +689,12 @@ object AudioCodecEngine {
                 bitrateBps = bitrateBps,
                 format = targetFormat
             ) { p ->
-                onProgress(0.62f + p * 0.34f, "Encoding ${targetFormat.displayName}...")
+                throttledProgress(0.62f + p * 0.34f, "Encoding ${targetFormat.displayName}...")
             }
 
             val exportedMs = (mergedPcm.length() * 1000L) / (2L * targetChannels * targetRate)
-            onProgress(0.97f, "Saving clean audio...")
-            return@withContext saveExportedFile(
+            throttledProgress(0.97f, "Saving clean audio...")
+            return@withBackgroundAudio saveExportedFile(
                 context = context,
                 sourceFile = tempOut,
                 fileName = "$cleanBase.${targetFormat.extension}",
@@ -646,13 +717,14 @@ object AudioCodecEngine {
         crossfadeMs: Long,
         outputBaseName: String,
         onProgress: (Float, String) -> Unit
-    ): ExportedAudio = withContext(Dispatchers.IO) {
+    ): ExportedAudio = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
         require(tracks.size >= 2) { "Select at least 2 tracks to merge." }
         val tempOut = File(context.cacheDir, "merge_${System.currentTimeMillis()}.${outputFormat.extension}")
 
         try {
             if (outputFormat == OutputFormat.MP3 && NativeAudioBridge.isCoreFfmpegReady) {
-                onProgress(0.05f, "Merging via libffmpeg.so (FFmpeg 6.1.2)...")
+                throttledProgress(0.05f, "Merging via libffmpeg.so (FFmpeg 6.1.2)...")
                 val tempInputs = tracks.mapIndexed { idx, t ->
                     val ext = t.extension.ifBlank { "mp3" }
                     copyUriToTempFile(context, t.uri, "merge_in_${idx}_${System.currentTimeMillis()}.$ext")
@@ -664,7 +736,7 @@ object AudioCodecEngine {
                         crossfadeMs = crossfadeMs,
                         bitrateKbps = (bitrateBps / 1000).coerceIn(32, 320),
                         listener = NativeProgressListener { p, stage ->
-                            onProgress(0.05f + p * 0.90f, stage.ifBlank { "Merging MP3 streams..." })
+                            throttledProgress(0.05f + p * 0.90f, stage.ifBlank { "Merging MP3 streams..." })
                         }
                     )
                     if (rc != 0) {
@@ -672,8 +744,8 @@ object AudioCodecEngine {
                         throw IllegalStateException(errMsg)
                     }
                     val totalDur = (tracks.sumOf { it.durationMs } - (crossfadeMs * (tracks.size - 1))).coerceAtLeast(0L)
-                    onProgress(0.96f, "Saving merged MP3...")
-                    return@withContext saveExportedFile(
+                    throttledProgress(0.96f, "Saving merged MP3...")
+                    return@withBackgroundAudio saveExportedFile(
                         context = context,
                         sourceFile = tempOut,
                         fileName = sanitizeFileName(outputBaseName) + ".mp3",
@@ -689,17 +761,17 @@ object AudioCodecEngine {
 
             val allMp3 = tracks.all { it.isMp3 }
             if (allMp3 && outputFormat == OutputFormat.MP3 && crossfadeMs == 0L) {
-                onProgress(0.1f, "Inspecting MP3 frame compatibility...")
+                throttledProgress(0.1f, "Inspecting MP3 frame compatibility...")
                 val tempInputs = tracks.mapIndexed { idx, t ->
                     copyUriToTempFile(context, t.uri, "merge_in_${idx}_${System.currentTimeMillis()}.mp3")
                 }
                 try {
                     if (Mp3FrameEngine.canMergeLosslessly(tempInputs)) {
-                        onProgress(0.25f, "Merging MP3 frames losslessly...")
+                        throttledProgress(0.25f, "Merging MP3 frames losslessly...")
                         val dur = Mp3FrameEngine.mergeMp3Lossless(tempInputs, tempOut) { p ->
-                            onProgress(0.25f + p * 0.7f, "Merging MP3 streams...")
+                            throttledProgress(0.25f + p * 0.7f, "Merging MP3 streams...")
                         }
-                        return@withContext saveExportedFile(
+                        return@withBackgroundAudio saveExportedFile(
                             context = context,
                             sourceFile = tempOut,
                             fileName = sanitizeFileName(outputBaseName) + ".mp3",
@@ -725,7 +797,7 @@ object AudioCodecEngine {
                 tracks.forEachIndexed { idx, track ->
                     val trackPcm = File(context.cacheDir, "part_pcm_${idx}_${System.currentTimeMillis()}.raw")
                     try {
-                        onProgress((idx.toFloat() / tracks.size) * 0.55f, "Decoding track ${idx + 1} of ${tracks.size}...")
+                        throttledProgress((idx.toFloat() / tracks.size) * 0.55f, "Decoding track ${idx + 1} of ${tracks.size}...")
                         decodeUriToPcmFile(
                             context = context,
                             uri = track.uri,
@@ -747,7 +819,7 @@ object AudioCodecEngine {
                     }
                 }
 
-                onProgress(0.6f, "Encoding merged audio to ${targetFormat.displayName}...")
+                throttledProgress(0.6f, "Encoding merged audio to ${targetFormat.displayName}...")
                 encodePcmFile(
                     pcmFile = mergedPcm,
                     outFile = tempOut,
@@ -756,11 +828,11 @@ object AudioCodecEngine {
                     bitrateBps = bitrateBps,
                     format = targetFormat
                 ) { p ->
-                    onProgress(0.6f + p * 0.36f, "Encoding ${targetFormat.displayName}...")
+                    throttledProgress(0.6f + p * 0.36f, "Encoding ${targetFormat.displayName}...")
                 }
 
                 val durationMs = (totalSamplesPerChannel * 1000L) / sampleRate
-                return@withContext saveExportedFile(
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension,
@@ -785,7 +857,8 @@ object AudioCodecEngine {
         bitrateBps: Int,
         outputPrefix: String,
         onProgress: (Float, String) -> Unit
-    ): List<ExportedAudio> = withContext(Dispatchers.IO) {
+    ): List<ExportedAudio> = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
         require(rangesMs.isNotEmpty()) { "No split ranges defined." }
         val safePrefix = sanitizeFileName(outputPrefix)
         val exports = mutableListOf<ExportedAudio>()
@@ -797,14 +870,14 @@ object AudioCodecEngine {
                 File(context.cacheDir, "split_out_${idx}_${System.currentTimeMillis()}.mp3")
             }
             try {
-                onProgress(0.08f, "Splitting via libffmpeg.so (FFmpeg 6.1.2)...")
+                throttledProgress(0.08f, "Splitting via libffmpeg.so (FFmpeg 6.1.2)...")
                 val rc = NativeAudioBridge.nativeSplitMp3(
                     inputPath = tempIn.absolutePath,
                     startMsList = rangesMs.map { it.first }.toLongArray(),
                     endMsList = rangesMs.map { it.second }.toLongArray(),
                     outputPaths = tempOuts.map { it.absolutePath }.toTypedArray(),
                     listener = NativeProgressListener { p, stage ->
-                        onProgress(0.08f + p * 0.72f, stage.ifBlank { "Splitting MP3 clips..." })
+                        throttledProgress(0.08f + p * 0.72f, stage.ifBlank { "Splitting MP3 clips..." })
                     }
                 )
                 if (rc != 0) {
@@ -812,7 +885,7 @@ object AudioCodecEngine {
                     throw IllegalStateException(errMsg)
                 }
                 tempOuts.forEachIndexed { idx, file ->
-                    onProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
+                    throttledProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
                     val clipName = if (rangesMs.size == 1) "${safePrefix}.mp3" else "${safePrefix}_part${idx + 1}.mp3"
                     exports += saveExportedFile(
                         context = context,
@@ -824,7 +897,7 @@ object AudioCodecEngine {
                         operationType = OperationType.SPLIT
                     )
                 }
-                return@withContext exports
+                return@withBackgroundAudio exports
             } finally {
                 tempIn.delete()
                 tempOuts.forEach { it.delete() }
@@ -837,12 +910,12 @@ object AudioCodecEngine {
                 File(context.cacheDir, "split_out_${idx}_${System.currentTimeMillis()}.mp3")
             }
             try {
-                onProgress(0.15f, "Splitting MP3 into ${rangesMs.size} lossless clips...")
+                throttledProgress(0.15f, "Splitting MP3 into ${rangesMs.size} lossless clips...")
                 val durations = Mp3FrameEngine.splitMp3Lossless(tempIn, rangesMs, tempOuts) { p ->
-                    onProgress(0.15f + p * 0.65f, "Splitting MP3 frames...")
+                    throttledProgress(0.15f + p * 0.65f, "Splitting MP3 frames...")
                 }
                 tempOuts.forEachIndexed { idx, file ->
-                    onProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
+                    throttledProgress(0.8f + (idx.toFloat() / tempOuts.size) * 0.2f, "Saving clip ${idx + 1}/${tempOuts.size}...")
                     val clipName = if (rangesMs.size == 1) "${safePrefix}.mp3" else "${safePrefix}_part${idx + 1}.mp3"
                     val dur = durations[idx].takeIf { it > 0L } ?: (rangesMs[idx].second - rangesMs[idx].first)
                     exports += saveExportedFile(
@@ -855,7 +928,7 @@ object AudioCodecEngine {
                         operationType = OperationType.SPLIT
                     )
                 }
-                return@withContext exports
+                return@withBackgroundAudio exports
             } finally {
                 tempIn.delete()
                 tempOuts.forEach { it.delete() }
@@ -869,7 +942,7 @@ object AudioCodecEngine {
             try {
                 val baseP = idx.toFloat() / rangesMs.size
                 val span = 1f / rangesMs.size
-                onProgress(baseP, "Decoding clip ${idx + 1} of ${rangesMs.size}...")
+                throttledProgress(baseP, "Decoding clip ${idx + 1} of ${rangesMs.size}...")
                 val decoded = decodeUriToPcmFile(
                     context = context,
                     uri = track.uri,
@@ -879,7 +952,7 @@ object AudioCodecEngine {
                     targetChannels = track.channelCount.coerceIn(1, 2),
                     outPcmFile = pcmFile
                 ) {}
-                onProgress(baseP + span * 0.5f, "Encoding clip ${idx + 1} of ${rangesMs.size}...")
+                throttledProgress(baseP + span * 0.5f, "Encoding clip ${idx + 1} of ${rangesMs.size}...")
                 encodePcmFile(
                     pcmFile = pcmFile,
                     outFile = partFile,
@@ -907,7 +980,7 @@ object AudioCodecEngine {
                 pcmFile.delete()
             }
         }
-        onProgress(1f, "All ${exports.size} clips exported!")
+        throttledProgress(1f, "All ${exports.size} clips exported!")
         exports
     }
 
@@ -921,7 +994,8 @@ object AudioCodecEngine {
         bitrateMode: Mp3BitrateMode = Mp3BitrateMode.CBR,
         vbrQuality: VbrQualityOption = VbrQualityOption.V2,
         onProgress: (Float, String) -> Unit
-    ): ExportedAudio = withContext(Dispatchers.IO) {
+    ): ExportedAudio = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
         val tempOut = File(context.cacheDir, "conv_out_${System.currentTimeMillis()}.${targetFormat.extension}")
 
         if (targetFormat == OutputFormat.AMRNB || targetFormat == OutputFormat.AMRWB) {
@@ -936,7 +1010,7 @@ object AudioCodecEngine {
                 null
             }
             try {
-                onProgress(0.05f, "Decoding ${srcExt.uppercase()} for ${targetFormat.displayName}...")
+                throttledProgress(0.05f, "Decoding ${srcExt.uppercase()} for ${targetFormat.displayName}...")
                 val durationMs: Long
                 if (tempIn != null && NativeAudioBridge.isConverterFfmpegReady) {
                     val decRc = NativeAudioBridge.nativeDecodeToPcmFile(
@@ -945,7 +1019,7 @@ object AudioCodecEngine {
                         targetSampleRateHz = amrRate,
                         targetChannels = 1,
                         listener = NativeProgressListener { p, stage ->
-                            onProgress(0.05f + p * 0.45f, stage.ifBlank { "Decoding audio..." })
+                            throttledProgress(0.05f + p * 0.45f, stage.ifBlank { "Decoding audio..." })
                         }
                     )
                     if (decRc != 0) {
@@ -964,12 +1038,12 @@ object AudioCodecEngine {
                         targetChannels = 1,
                         outPcmFile = pcmFile
                     ) { p ->
-                        onProgress(0.05f + p * 0.45f, "Decoding audio...")
+                        throttledProgress(0.05f + p * 0.45f, "Decoding audio...")
                     }
                     durationMs = decoded.durationMs
                 }
 
-                onProgress(0.55f, "Encoding ${targetFormat.displayName}...")
+                throttledProgress(0.55f, "Encoding ${targetFormat.displayName}...")
                 encodePcmToAmrFile(
                     pcmFile = pcmFile,
                     outFile = tempOut,
@@ -977,12 +1051,12 @@ object AudioCodecEngine {
                     bitrateBps = amrBitrateBps,
                     isWideband = isWideband
                 ) { p ->
-                    onProgress(0.55f + p * 0.40f, "Encoding ${targetFormat.displayName}...")
+                    throttledProgress(0.55f + p * 0.40f, "Encoding ${targetFormat.displayName}...")
                 }
 
                 val amrKbpsLabel = String.format(java.util.Locale.US, "%.1f", amrBitrateBps / 1000.0)
-                onProgress(0.97f, "Saving ${targetFormat.displayName} file...")
-                return@withContext saveExportedFile(
+                throttledProgress(0.97f, "Saving ${targetFormat.displayName} file...")
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension,
@@ -1008,7 +1082,7 @@ object AudioCodecEngine {
                 } else {
                     "Transcoding ${srcExt.uppercase()} to ${targetFormat.displayName}..."
                 }
-                onProgress(0.05f, stageTitle)
+                throttledProgress(0.05f, stageTitle)
                 val rc = NativeAudioBridge.nativeConvertAudio(
                     inputPath = tempIn.absolutePath,
                     outputPath = tempOut.absolutePath,
@@ -1020,7 +1094,7 @@ object AudioCodecEngine {
                     sampleRateHz = sampleRateHz,
                     channels = track.channelCount.coerceIn(1, 2),
                     listener = NativeProgressListener { p, stage ->
-                        onProgress(0.05f + p * 0.90f, stage.ifBlank { "Converting to ${targetFormat.displayName}..." })
+                        throttledProgress(0.05f + p * 0.90f, stage.ifBlank { "Converting to ${targetFormat.displayName}..." })
                     }
                 )
                 if (rc != 0) {
@@ -1044,8 +1118,8 @@ object AudioCodecEngine {
                     NativeAudioBridge.nativeProbeAudioInfo(tempOut.absolutePath)?.firstOrNull()?.takeIf { it > 0L } ?: 0L
                 }
 
-                onProgress(0.97f, "Saving converted ${targetFormat.displayName}...")
-                return@withContext saveExportedFile(
+                throttledProgress(0.97f, "Saving converted ${targetFormat.displayName}...")
+                return@withBackgroundAudio saveExportedFile(
                     context = context,
                     sourceFile = tempOut,
                     fileName = sanitizeFileName(outputBaseName) + "." + targetFormat.extension,
@@ -1086,7 +1160,7 @@ object AudioCodecEngine {
         val resolvedSampleRate = if (sampleRateHz > 0) sampleRateHz else track.sampleRate.coerceIn(8000, 48000)
         val pcmFile = File(context.cacheDir, "conv_pcm_${System.currentTimeMillis()}.raw")
         try {
-            onProgress(0.05f, "Decoding ${track.extension.uppercase()} source...")
+            throttledProgress(0.05f, "Decoding ${track.extension.uppercase()} source...")
             val decoded = decodeUriToPcmFile(
                 context = context,
                 uri = track.uri,
@@ -1096,10 +1170,10 @@ object AudioCodecEngine {
                 targetChannels = track.channelCount.coerceIn(1, 2),
                 outPcmFile = pcmFile
             ) { p ->
-                onProgress(0.05f + p * 0.50f, "Decoding audio...")
+                throttledProgress(0.05f + p * 0.50f, "Decoding audio...")
             }
 
-            onProgress(0.58f, "Encoding to ${targetFormat.displayName}...")
+            throttledProgress(0.58f, "Encoding to ${targetFormat.displayName}...")
             encodePcmFile(
                 pcmFile = pcmFile,
                 outFile = tempOut,
@@ -1108,10 +1182,10 @@ object AudioCodecEngine {
                 bitrateBps = bitrateBps,
                 format = targetFormat
             ) { p ->
-                onProgress(0.58f + p * 0.38f, "Encoding ${targetFormat.displayName}...")
+                throttledProgress(0.58f + p * 0.38f, "Encoding ${targetFormat.displayName}...")
             }
 
-            onProgress(0.97f, "Saving converted file...")
+            throttledProgress(0.97f, "Saving converted file...")
             saveExportedFile(
                 context = context,
                 sourceFile = tempOut,
@@ -1507,9 +1581,9 @@ object AudioCodecEngine {
     ): Long {
         val bytesPerFrame = 2 * channels
         if (!mergedPcm.exists() || mergedPcm.length() == 0L || crossfadeMs <= 0L) {
-            FileOutputStream(mergedPcm, true).use { out ->
-                FileInputStream(nextPcm).use { input ->
-                    input.copyTo(out)
+            BufferedOutputStream(FileOutputStream(mergedPcm, true), IO_BUFFER_SIZE).use { out ->
+                BufferedInputStream(FileInputStream(nextPcm), IO_BUFFER_SIZE).use { input ->
+                    input.copyTo(out, IO_BUFFER_SIZE)
                 }
             }
             return mergedPcm.length() / bytesPerFrame
@@ -1521,8 +1595,10 @@ object AudioCodecEngine {
         val actualOverlap = minOf(overlapFrames, prevFrames / 2, nextFrames / 2)
 
         if (actualOverlap <= 0) {
-            FileOutputStream(mergedPcm, true).use { out ->
-                FileInputStream(nextPcm).use { input -> input.copyTo(out) }
+            BufferedOutputStream(FileOutputStream(mergedPcm, true), IO_BUFFER_SIZE).use { out ->
+                BufferedInputStream(FileInputStream(nextPcm), IO_BUFFER_SIZE).use { input ->
+                    input.copyTo(out, IO_BUFFER_SIZE)
+                }
             }
             return mergedPcm.length() / bytesPerFrame
         }
@@ -1693,14 +1769,35 @@ object AudioCodecEngine {
 
     private fun resamplePcmFile(srcFile: File, srcRate: Int, dstRate: Int, channels: Int): File {
         val dstFile = File(srcFile.parentFile, "resamp_${System.currentTimeMillis()}.raw")
-        val rawBytes = srcFile.readBytes()
-        val totalShorts = rawBytes.size / 2
-        val srcShorts = ShortArray(totalShorts) { i ->
-            (((rawBytes[i * 2 + 1].toInt()) shl 8) or (rawBytes[i * 2].toInt() and 0xFF)).toShort()
-        }
-        val resampled = convertChannelsAndResample(srcShorts, srcRate, channels, dstRate, channels)
-        BufferedOutputStream(FileOutputStream(dstFile)).use { bos ->
-            writeShortsLittleEndian(resampled, bos, ByteArray(16384))
+        val bytesPerFrame = 2 * channels.coerceAtLeast(1)
+        val chunkFrames = 8192
+        val inBuffer = ByteArray(chunkFrames * bytesPerFrame)
+        val scratchOut = ByteArray(16384)
+        var remainderBytes = 0
+
+        BufferedInputStream(FileInputStream(srcFile), IO_BUFFER_SIZE).use { bis ->
+            BufferedOutputStream(FileOutputStream(dstFile), IO_BUFFER_SIZE).use { bos ->
+                while (true) {
+                    val read = bis.read(inBuffer, remainderBytes, inBuffer.size - remainderBytes)
+                    if (read <= 0 && remainderBytes == 0) break
+                    val totalBytes = remainderBytes + max(0, read)
+                    val completeFrames = totalBytes / bytesPerFrame
+                    val usableBytes = completeFrames * bytesPerFrame
+                    if (usableBytes > 0) {
+                        val totalShorts = usableBytes / 2
+                        val srcShorts = ShortArray(totalShorts) { i ->
+                            (((inBuffer[i * 2 + 1].toInt()) shl 8) or (inBuffer[i * 2].toInt() and 0xFF)).toShort()
+                        }
+                        val resampled = convertChannelsAndResample(srcShorts, srcRate, channels, dstRate, channels)
+                        writeShortsLittleEndian(resampled, bos, scratchOut)
+                    }
+                    remainderBytes = totalBytes - usableBytes
+                    if (remainderBytes > 0 && usableBytes > 0) {
+                        System.arraycopy(inBuffer, usableBytes, inBuffer, 0, remainderBytes)
+                    }
+                    if (read <= 0) break
+                }
+            }
         }
         return dstFile
     }
@@ -1775,7 +1872,9 @@ object AudioCodecEngine {
                 val itemUri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
                 if (itemUri != null) {
                     resolver.openOutputStream(itemUri)?.use { out ->
-                        internalTarget.inputStream().use { it.copyTo(out) }
+                        BufferedInputStream(internalTarget.inputStream(), IO_BUFFER_SIZE).use { input ->
+                            input.copyTo(out, IO_BUFFER_SIZE)
+                        }
                     }
                     values.clear()
                     values.put(MediaStore.Audio.Media.IS_PENDING, 0)
@@ -1814,8 +1913,8 @@ object AudioCodecEngine {
     private fun copyUriToTempFile(context: Context, uri: Uri, tempName: String): File {
         val tempFile = File(context.cacheDir, tempName)
         context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(tempFile).use { output ->
-                input.copyTo(output)
+            BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_SIZE).use { output ->
+                input.copyTo(output, IO_BUFFER_SIZE)
             }
         } ?: throw IllegalStateException("Unable to read selected audio file.")
         return tempFile

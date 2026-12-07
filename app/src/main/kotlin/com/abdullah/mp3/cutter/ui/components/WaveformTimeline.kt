@@ -133,8 +133,8 @@ fun WaveformRangeEditor(
                     )
                 }
         ) {
+            val bars = remember(waveform) { waveform.ifEmpty { List(80) { 0.4f } } }
             Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 12.dp)) {
-                val bars = waveform.ifEmpty { List(80) { 0.4f } }
                 val barSlot = size.width / bars.size
                 val barWidth = (barSlot * 0.58f).coerceAtLeast(2f)
                 val centerY = size.height / 2f
@@ -246,8 +246,8 @@ fun WaveformSplitCanvas(
             }
             .padding(14.dp)
     ) {
+        val bars = remember(waveform) { waveform.ifEmpty { List(80) { 0.45f } } }
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val bars = waveform.ifEmpty { List(80) { 0.45f } }
             val barSlot = size.width / bars.size
             val barWidth = (barSlot * 0.58f).coerceAtLeast(2f)
             val centerY = size.height / 2f
@@ -341,8 +341,8 @@ fun WaveformCutRecorderCanvas(
             }
             .padding(14.dp)
     ) {
+        val bars = remember(waveform) { waveform.ifEmpty { List(80) { 0.45f } } }
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val bars = waveform.ifEmpty { List(80) { 0.45f } }
             val barSlot = size.width / bars.size
             val barWidth = (barSlot * 0.58f).coerceAtLeast(2f)
             val centerY = size.height / 2f

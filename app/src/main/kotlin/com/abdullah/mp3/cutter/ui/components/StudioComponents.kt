@@ -1,6 +1,7 @@
 package com.abdullah.mp3.cutter.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,12 +41,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -209,7 +213,9 @@ fun EmptyAudioPickerCard(
             Spacer(Modifier.height(20.dp))
             if (isLoading) {
                 LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth(0.65f)
+                        .clearAndSetSemantics {},
                     color = accentColor
                 )
                 Spacer(Modifier.height(8.dp))
@@ -300,6 +306,11 @@ fun ProcessingOverlayDialog(
     when (state) {
         ProcessingState.Idle -> Unit
         is ProcessingState.Running -> {
+            val animatedProgress by animateFloatAsState(
+                targetValue = state.progress.coerceIn(0f, 1f),
+                label = "export_progress"
+            )
+            val percent = (state.progress.coerceIn(0f, 1f) * 100).toInt()
             AlertDialog(
                 onDismissRequest = {},
                 title = { Text("Processing Audio") },
@@ -311,19 +322,28 @@ fun ProcessingOverlayDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(16.dp))
-                        LinearProgressIndicator(
-                            progress = { state.progress.coerceIn(0f, 1f) },
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(8.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = "${(state.progress * 100).toInt()}%",
-                            style = MonoTimestampStyle,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                                .clearAndSetSemantics {
+                                    contentDescription = "Processing audio in background"
+                                }
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { animatedProgress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clearAndSetSemantics {}
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "$percent%",
+                                style = MonoTimestampStyle,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 },
                 confirmButton = {}
