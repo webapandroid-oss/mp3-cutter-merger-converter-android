@@ -133,7 +133,7 @@ fun LibraryScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Cut, merge, split, or convert a track to see it here.",
+                                text = "Cut, merge, split, convert, or mix a track to see it here.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

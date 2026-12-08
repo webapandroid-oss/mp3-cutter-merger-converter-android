@@ -692,6 +692,701 @@ int convertAudioInternal(
     return 0;
 }
 
+class AudioStreamFloatReader {
+public:
+    int open(const std::string& path, int targetSr, int targetCh, int64_t startOffsetMs) {
+        int ret = avformat_open_input(&inGuard_.ctx, path.c_str(), nullptr, nullptr);
+        if (ret < 0) {
+            setConvError("Failed to open mixer input: " + ffmpegErrStr(ret));
+            return ret;
+        }
+        ret = avformat_find_stream_info(inGuard_.ctx, nullptr);
+        if (ret < 0) {
+            setConvError("Failed to inspect mixer stream: " + ffmpegErrStr(ret));
+            return ret;
+        }
+        audioIdx_ = av_find_best_stream(inGuard_.ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+        if (audioIdx_ < 0) {
+            setConvError("No audio stream found in selected file.");
+            return AVERROR_STREAM_NOT_FOUND;
+        }
+
+        inStream_ = inGuard_.ctx->streams[audioIdx_];
+        const AVCodec* decoder = avcodec_find_decoder(inStream_->codecpar->codec_id);
+        if (!decoder) {
+            setConvError("Unsupported audio codec in mixer input.");
+            return AVERROR_DECODER_NOT_FOUND;
+        }
+
+        decGuard_.ctx = avcodec_alloc_context3(decoder);
+        if (!decGuard_.ctx) return AVERROR(ENOMEM);
+        ret = avcodec_parameters_to_context(decGuard_.ctx, inStream_->codecpar);
+        if (ret < 0) return ret;
+        decGuard_.ctx->pkt_timebase = inStream_->time_base;
+        ret = avcodec_open2(decGuard_.ctx, decoder, nullptr);
+        if (ret < 0) {
+            setConvError("Failed to open mixer decoder: " + ffmpegErrStr(ret));
+            return ret;
+        }
+
+        srcSr_ = decGuard_.ctx->sample_rate > 0 ? decGuard_.ctx->sample_rate : 44100;
+        srcCh_ = decGuard_.ctx->ch_layout.nb_channels > 0 ? decGuard_.ctx->ch_layout.nb_channels : 2;
+        targetSr_ = targetSr;
+        targetCh_ = targetCh;
+
+        if (inStream_->duration != AV_NOPTS_VALUE && inStream_->time_base.den > 0) {
+            durationMs_ = av_rescale_q(inStream_->duration, inStream_->time_base, AVRational{1, 1000});
+        } else if (inGuard_.ctx->duration != AV_NOPTS_VALUE) {
+            durationMs_ = inGuard_.ctx->duration / 1000LL;
+        }
+
+        ret = initResampler();
+        if (ret < 0) return ret;
+
+        fifoGuard_.fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLT, targetCh_, 16384);
+        if (!fifoGuard_.fifo) return AVERROR(ENOMEM);
+
+        if (startOffsetMs > 0) {
+            int64_t seekUs = startOffsetMs * 1000LL;
+            if (durationMs_ > 0 && seekUs >= durationMs_ * 1000LL) {
+                seekUs = 0;
+            }
+            if (seekUs > 0) {
+                startTrimUs_ = seekUs;
+                int64_t seekTs = av_rescale_q(seekUs, AVRational{1, AV_TIME_BASE}, inStream_->time_base);
+                av_seek_frame(inGuard_.ctx, audioIdx_, seekTs, AVSEEK_FLAG_BACKWARD);
+                avcodec_flush_buffers(decGuard_.ctx);
+            }
+        }
+        return 0;
+    }
+
+    int srcSampleRate() const { return srcSr_; }
+    int srcChannels() const { return srcCh_; }
+    int64_t durationMs() const { return durationMs_; }
+    bool isEofReached() const { return eof_ && av_audio_fifo_size(fifoGuard_.fifo) == 0; }
+
+    int readFrames(float* outInterleaved, int requestedFrames, bool loopOnEof) {
+        if (requestedFrames <= 0 || !outInterleaved) return 0;
+        int loopAttempts = 0;
+
+        while (av_audio_fifo_size(fifoGuard_.fifo) < requestedFrames) {
+            if (!eof_) {
+                int stepRet = decodeMoreIntoFifo();
+                if (stepRet < 0) return stepRet;
+                continue;
+            }
+            if (loopOnEof && totalDecodedFrames_ > 0 && loopAttempts < 2) {
+                loopAttempts++;
+                int rRet = rewindToStart();
+                if (rRet < 0) return rRet;
+                continue;
+            }
+            break;
+        }
+
+        int avail = av_audio_fifo_size(fifoGuard_.fifo);
+        int toRead = std::min(requestedFrames, avail);
+        if (toRead > 0) {
+            void* outPtrs[1] = { outInterleaved };
+            int actuallyRead = av_audio_fifo_read(fifoGuard_.fifo, outPtrs, toRead);
+            if (actuallyRead < 0) return actuallyRead;
+            return actuallyRead;
+        }
+        return 0;
+    }
+
+private:
+    int initResampler() {
+        AVChannelLayout inLayout{};
+        if (decGuard_.ctx->ch_layout.nb_channels > 0) {
+            av_channel_layout_copy(&inLayout, &decGuard_.ctx->ch_layout);
+        } else {
+            av_channel_layout_default(&inLayout, srcCh_);
+        }
+        AVChannelLayout outLayout{};
+        av_channel_layout_default(&outLayout, targetCh_);
+
+        int ret = swr_alloc_set_opts2(
+            &swrGuard_.ctx,
+            &outLayout,
+            AV_SAMPLE_FMT_FLT,
+            targetSr_,
+            &inLayout,
+            decGuard_.ctx->sample_fmt,
+            srcSr_,
+            0,
+            nullptr
+        );
+        av_channel_layout_uninit(&inLayout);
+        av_channel_layout_uninit(&outLayout);
+        if (ret < 0 || !swrGuard_.ctx || swr_init(swrGuard_.ctx) < 0) {
+            setConvError("Failed to initialize mixer SwrContext.");
+            return ret < 0 ? ret : AVERROR_UNKNOWN;
+        }
+        return 0;
+    }
+
+    int pushFrameToFifo(const uint8_t** inData, int inSamples) {
+        int dstNb = av_rescale_rnd(
+            swr_get_delay(swrGuard_.ctx, srcSr_) + inSamples,
+            targetSr_,
+            srcSr_,
+            AV_ROUND_UP
+        );
+        if (dstNb <= 0) return 0;
+
+        resampBuf_.resize(static_cast<size_t>(dstNb) * static_cast<size_t>(targetCh_));
+        uint8_t* outPtrs[1] = { reinterpret_cast<uint8_t*>(resampBuf_.data()) };
+        int conv = swr_convert(swrGuard_.ctx, outPtrs, dstNb, inData, inSamples);
+        if (conv < 0) return conv;
+        if (conv > 0) {
+            if (av_audio_fifo_realloc(fifoGuard_.fifo, av_audio_fifo_size(fifoGuard_.fifo) + conv) < 0) {
+                return AVERROR(ENOMEM);
+            }
+            void* writePtrs[1] = { resampBuf_.data() };
+            av_audio_fifo_write(fifoGuard_.fifo, writePtrs, conv);
+            totalDecodedFrames_ += conv;
+        }
+        return 0;
+    }
+
+    int decodeMoreIntoFifo() {
+        while (av_read_frame(inGuard_.ctx, pktGuard_.pkt) >= 0) {
+            if (pktGuard_.pkt->stream_index != audioIdx_) {
+                av_packet_unref(pktGuard_.pkt);
+                continue;
+            }
+            int sRet = avcodec_send_packet(decGuard_.ctx, pktGuard_.pkt);
+            av_packet_unref(pktGuard_.pkt);
+            if (sRet < 0) continue;
+
+            while (true) {
+                int rRet = avcodec_receive_frame(decGuard_.ctx, decFrame_.frame);
+                if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+                if (rRet < 0) return rRet;
+
+                if (startTrimUs_ > 0 && decFrame_.frame->pts != AV_NOPTS_VALUE) {
+                    int64_t ptsUs = av_rescale_q(
+                        decFrame_.frame->pts,
+                        inStream_->time_base,
+                        AVRational{1, AV_TIME_BASE}
+                    );
+                    if (ptsUs < startTrimUs_ - 40000LL) {
+                        av_frame_unref(decFrame_.frame);
+                        continue;
+                    }
+                    startTrimUs_ = 0;
+                }
+
+                int pRet = pushFrameToFifo(
+                    const_cast<const uint8_t**>(decFrame_.frame->extended_data),
+                    decFrame_.frame->nb_samples
+                );
+                av_frame_unref(decFrame_.frame);
+                if (pRet < 0) return pRet;
+                return 0;
+            }
+        }
+
+        // Reached EOF: flush decoder and resampler
+        avcodec_send_packet(decGuard_.ctx, nullptr);
+        while (true) {
+            int rRet = avcodec_receive_frame(decGuard_.ctx, decFrame_.frame);
+            if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+            if (rRet < 0) break;
+            int pRet = pushFrameToFifo(
+                const_cast<const uint8_t**>(decFrame_.frame->extended_data),
+                decFrame_.frame->nb_samples
+            );
+            av_frame_unref(decFrame_.frame);
+            if (pRet < 0) return pRet;
+        }
+        while (swr_get_delay(swrGuard_.ctx, srcSr_) > 0) {
+            int before = av_audio_fifo_size(fifoGuard_.fifo);
+            if (pushFrameToFifo(nullptr, 0) < 0 || av_audio_fifo_size(fifoGuard_.fifo) == before) break;
+        }
+        eof_ = true;
+        return 0;
+    }
+
+    int rewindToStart() {
+        int seekRet = av_seek_frame(inGuard_.ctx, audioIdx_, 0, AVSEEK_FLAG_BACKWARD);
+        if (seekRet < 0) {
+            return seekRet;
+        }
+        avcodec_flush_buffers(decGuard_.ctx);
+        swr_close(swrGuard_.ctx);
+        int initRet = swr_init(swrGuard_.ctx);
+        if (initRet < 0) return initRet;
+        startTrimUs_ = 0;
+        eof_ = false;
+        return 0;
+    }
+
+    FormatInputGuard inGuard_;
+    AVStream* inStream_ = nullptr;
+    CodecContextGuard decGuard_;
+    SwrGuard swrGuard_;
+    FifoGuard fifoGuard_;
+    PacketGuard pktGuard_;
+    FrameGuard decFrame_;
+    std::vector<float> resampBuf_;
+    int audioIdx_ = -1;
+    int srcSr_ = 44100;
+    int srcCh_ = 2;
+    int targetSr_ = 44100;
+    int targetCh_ = 2;
+    int64_t durationMs_ = 0;
+    int64_t startTrimUs_ = 0;
+    int64_t totalDecodedFrames_ = 0;
+    bool eof_ = false;
+};
+
+inline float softLimitSample(float x) {
+    float ax = std::fabs(x);
+    if (ax <= 0.85f) return x;
+    float excess = ax - 0.85f;
+    float limited = 0.85f + 0.15f * std::tanh(excess / 0.15f);
+    return (x >= 0.0f) ? limited : -limited;
+}
+
+int mixAudioInternal(
+    JNIEnv* env,
+    const std::string& voicePath,
+    const std::string& musicPath,
+    const std::string& outputPath,
+    const std::string& muxerNameReq,
+    const std::string& codecNameReq,
+    int bitrateKbps,
+    int sampleRateHz,
+    float voiceVolume,
+    float musicVolume,
+    int64_t voiceDelayMs,
+    int64_t musicOffsetMs,
+    bool loopMusic,
+    bool matchVoiceDuration,
+    bool autoDuck,
+    int64_t musicFadeInMs,
+    int64_t musicFadeOutMs,
+    jobject listener
+) {
+    g_conv_last_error.clear();
+    resetConvProgressThrottle();
+    reportProgress(env, listener, 0.02f, "Opening tracks in FFmpeg 6.1.0 mixer...");
+
+    // Probe sample rate & channel count from both inputs first
+    int probeVoiceSr = 44100, probeVoiceCh = 2;
+    int probeMusicSr = 44100, probeMusicCh = 2;
+    int64_t probeVoiceDurMs = 0, probeMusicDurMs = 0;
+    auto probeStream = [](const std::string& path, int& outSr, int& outCh, int64_t& outDurMs) -> int {
+        FormatInputGuard g;
+        int r = avformat_open_input(&g.ctx, path.c_str(), nullptr, nullptr);
+        if (r < 0) return r;
+        r = avformat_find_stream_info(g.ctx, nullptr);
+        if (r < 0) return r;
+        int idx = av_find_best_stream(g.ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+        if (idx < 0) return AVERROR_STREAM_NOT_FOUND;
+        AVStream* st = g.ctx->streams[idx];
+        if (st->codecpar->sample_rate > 0) outSr = st->codecpar->sample_rate;
+        if (st->codecpar->ch_layout.nb_channels > 0) outCh = st->codecpar->ch_layout.nb_channels;
+        if (st->duration != AV_NOPTS_VALUE && st->time_base.den > 0) {
+            outDurMs = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000});
+        } else if (g.ctx->duration != AV_NOPTS_VALUE) {
+            outDurMs = g.ctx->duration / 1000LL;
+        }
+        return 0;
+    };
+
+    int ret = probeStream(voicePath, probeVoiceSr, probeVoiceCh, probeVoiceDurMs);
+    if (ret < 0) {
+        setConvError("Failed to open primary audio track: " + ffmpegErrStr(ret));
+        return ret;
+    }
+    ret = probeStream(musicPath, probeMusicSr, probeMusicCh, probeMusicDurMs);
+    if (ret < 0) {
+        setConvError("Failed to open background music track: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    std::string activeCodec = codecNameReq.empty() ? "libmp3lame" : codecNameReq;
+    std::string activeMuxer = muxerNameReq.empty() ? "mp3" : muxerNameReq;
+    const bool isMp3Target = (activeCodec == "libmp3lame" || activeMuxer == "mp3");
+
+    const AVCodec* encoder = avcodec_find_encoder_by_name(activeCodec.c_str());
+    if (!encoder && isMp3Target) {
+        encoder = avcodec_find_encoder(AV_CODEC_ID_MP3);
+    } else if (!encoder && activeCodec == "vorbis" && activeMuxer == "ogg") {
+        encoder = avcodec_find_encoder_by_name("opus");
+        if (encoder) activeCodec = "opus";
+    }
+    if (!encoder) {
+        setConvError("Encoder '" + activeCodec + "' not found in FFmpeg 6.1.0 build.");
+        return AVERROR_ENCODER_NOT_FOUND;
+    }
+
+    int desiredSr = (sampleRateHz > 0) ? sampleRateHz : std::max(probeVoiceSr, probeMusicSr);
+    int targetSr = isMp3Target
+        ? snapToMp3SampleRate(desiredSr)
+        : snapSampleRateForCodec(activeCodec, encoder, desiredSr, bitrateKbps);
+    int targetCh = std::max(1, std::min(2, std::max(probeVoiceCh, probeMusicCh)));
+
+    AudioStreamFloatReader voiceReader;
+    ret = voiceReader.open(voicePath, targetSr, targetCh, 0);
+    if (ret < 0) return ret;
+
+    AudioStreamFloatReader musicReader;
+    ret = musicReader.open(musicPath, targetSr, targetCh, std::max<int64_t>(0, musicOffsetMs));
+    if (ret < 0) return ret;
+
+    FormatOutputGuard outGuard;
+    ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, activeMuxer.c_str(), outputPath.c_str());
+    if ((ret < 0 || !outGuard.ctx) && activeMuxer == "ipod") {
+        ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, "mp4", outputPath.c_str());
+    } else if ((ret < 0 || !outGuard.ctx) && activeMuxer == "opus") {
+        ret = avformat_alloc_output_context2(&outGuard.ctx, nullptr, "ogg", outputPath.c_str());
+    }
+    if (ret < 0 || !outGuard.ctx) {
+        setConvError("Failed to create mixed output container (" + activeMuxer + "): " + ffmpegErrStr(ret));
+        return ret < 0 ? ret : AVERROR_UNKNOWN;
+    }
+
+    AVStream* outStream = avformat_new_stream(outGuard.ctx, nullptr);
+    if (!outStream) return AVERROR(ENOMEM);
+
+    CodecContextGuard encGuard;
+    encGuard.ctx = avcodec_alloc_context3(encoder);
+    if (!encGuard.ctx) return AVERROR(ENOMEM);
+    encGuard.ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+    encGuard.ctx->sample_rate = targetSr;
+    av_channel_layout_default(&encGuard.ctx->ch_layout, targetCh);
+    encGuard.ctx->time_base = AVRational{1, targetSr};
+    encGuard.ctx->sample_fmt = pickEncoderSampleFormat(encoder);
+
+    if (activeCodec == "libmp3lame" || encoder->id == AV_CODEC_ID_MP3) {
+        int snapped = snapCbrBitrateForSampleRate(bitrateKbps > 0 ? bitrateKbps : 192, targetSr);
+        encGuard.ctx->bit_rate = static_cast<int64_t>(snapped) * 1000LL;
+        av_opt_set_int(encGuard.ctx->priv_data, "abr", 0, 0);
+    } else if (!isLosslessOrPcmCodec(activeCodec)) {
+        int effKbps = std::max(32, std::min(510, bitrateKbps > 0 ? bitrateKbps : 192));
+        encGuard.ctx->bit_rate = static_cast<int64_t>(effKbps) * 1000LL;
+    }
+    if (outGuard.ctx->oformat->flags & AVFMT_GLOBALHEADER) {
+        encGuard.ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+
+    ret = avcodec_open2(encGuard.ctx, encoder, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to open mixer encoder (" + activeCodec + "): " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    ret = avcodec_parameters_from_context(outStream->codecpar, encGuard.ctx);
+    if (ret < 0) return ret;
+    outStream->time_base = encGuard.ctx->time_base;
+
+    if (!(outGuard.ctx->oformat->flags & AVFMT_NOFILE)) {
+        ret = avio_open(&outGuard.ctx->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
+        if (ret < 0) {
+            setConvError("Failed to open mixed output file: " + ffmpegErrStr(ret));
+            return ret;
+        }
+    }
+    ret = avformat_write_header(outGuard.ctx, nullptr);
+    if (ret < 0) {
+        setConvError("Failed to write mixed output header: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    AVChannelLayout fltLayout{};
+    av_channel_layout_default(&fltLayout, targetCh);
+    SwrGuard encSwr;
+    ret = swr_alloc_set_opts2(
+        &encSwr.ctx,
+        &encGuard.ctx->ch_layout,
+        encGuard.ctx->sample_fmt,
+        targetSr,
+        &fltLayout,
+        AV_SAMPLE_FMT_FLT,
+        targetSr,
+        0,
+        nullptr
+    );
+    av_channel_layout_uninit(&fltLayout);
+    if (ret < 0 || !encSwr.ctx || swr_init(encSwr.ctx) < 0) {
+        setConvError("Failed to initialize mixer output resampler.");
+        return ret < 0 ? ret : AVERROR_UNKNOWN;
+    }
+
+    const int codecFrameSize = encGuard.ctx->frame_size;
+    const int frameSize = (codecFrameSize > 0) ? codecFrameSize : 1024;
+    const bool supportsSmallLastFrame = (codecFrameSize <= 0) ||
+        ((encoder->capabilities & AV_CODEC_CAP_SMALL_LAST_FRAME) != 0);
+
+    FifoGuard encFifo;
+    encFifo.fifo = av_audio_fifo_alloc(encGuard.ctx->sample_fmt, targetCh, frameSize * 8);
+    if (!encFifo.fifo) return AVERROR(ENOMEM);
+
+    PacketGuard outPkt;
+    FrameGuard resampFrame;
+    int64_t nextPts = 0;
+
+    auto drainMixFifo = [&](bool flushAll) -> int {
+        while (av_audio_fifo_size(encFifo.fifo) >= frameSize ||
+               (flushAll && av_audio_fifo_size(encFifo.fifo) > 0)) {
+            int avail = av_audio_fifo_size(encFifo.fifo);
+            int curFrames = std::min(frameSize, avail);
+            int allocFrames = (!supportsSmallLastFrame && curFrames < frameSize) ? frameSize : curFrames;
+
+            FrameGuard encFrame;
+            encFrame.frame->nb_samples = allocFrames;
+            av_channel_layout_copy(&encFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
+            encFrame.frame->format = encGuard.ctx->sample_fmt;
+            encFrame.frame->sample_rate = targetSr;
+            int gRet = av_frame_get_buffer(encFrame.frame, 0);
+            if (gRet < 0) return gRet;
+
+            if (allocFrames > curFrames) {
+                av_samples_set_silence(
+                    encFrame.frame->data,
+                    0,
+                    allocFrames,
+                    targetCh,
+                    encGuard.ctx->sample_fmt
+                );
+            }
+            int read = av_audio_fifo_read(
+                encFifo.fifo,
+                reinterpret_cast<void**>(encFrame.frame->data),
+                curFrames
+            );
+            if (read < curFrames && allocFrames == curFrames) {
+                encFrame.frame->nb_samples = read;
+            }
+            encFrame.frame->pts = nextPts;
+            nextPts += encFrame.frame->nb_samples;
+
+            int sRet = avcodec_send_frame(encGuard.ctx, encFrame.frame);
+            if (sRet < 0) return sRet;
+            while (true) {
+                int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
+                if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+                if (rRet < 0) return rRet;
+                av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
+                outPkt.pkt->stream_index = 0;
+                int wRet = av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
+                av_packet_unref(outPkt.pkt);
+                if (wRet < 0) return wRet;
+            }
+        }
+        return 0;
+    };
+
+    auto encodeMixedChunk = [&](const float* interleaved, int nFrames) -> int {
+        if (nFrames <= 0) return 0;
+        int dstNb = av_rescale_rnd(
+            swr_get_delay(encSwr.ctx, targetSr) + nFrames,
+            targetSr,
+            targetSr,
+            AV_ROUND_UP
+        );
+        av_frame_unref(resampFrame.frame);
+        resampFrame.frame->nb_samples = dstNb;
+        av_channel_layout_copy(&resampFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
+        resampFrame.frame->format = encGuard.ctx->sample_fmt;
+        resampFrame.frame->sample_rate = targetSr;
+        int gRet = av_frame_get_buffer(resampFrame.frame, 0);
+        if (gRet < 0) return gRet;
+
+        const uint8_t* inPtrs[1] = { reinterpret_cast<const uint8_t*>(interleaved) };
+        int conv = swr_convert(encSwr.ctx, resampFrame.frame->data, dstNb, inPtrs, nFrames);
+        if (conv < 0) return conv;
+        if (conv > 0) {
+            if (av_audio_fifo_realloc(encFifo.fifo, av_audio_fifo_size(encFifo.fifo) + conv) < 0) {
+                return AVERROR(ENOMEM);
+            }
+            av_audio_fifo_write(encFifo.fifo, reinterpret_cast<void**>(resampFrame.frame->data), conv);
+            return drainMixFifo(false);
+        }
+        return 0;
+    };
+
+    const int64_t voiceDelayFrames = (std::max<int64_t>(0, voiceDelayMs) * targetSr) / 1000LL;
+    const int64_t voiceEstFrames = voiceDelayFrames + (std::max<int64_t>(0, probeVoiceDurMs) * targetSr) / 1000LL;
+    const int64_t musicRemMs = std::max<int64_t>(0, probeMusicDurMs - std::max<int64_t>(0, musicOffsetMs));
+    const int64_t musicEstFrames = (musicRemMs * targetSr) / 1000LL;
+    const int64_t estTotalFrames = matchVoiceDuration
+        ? voiceEstFrames
+        : std::max(voiceEstFrames, musicEstFrames);
+
+    const int64_t fadeInFrames = (std::max<int64_t>(0, musicFadeInMs) * targetSr) / 1000LL;
+    const int64_t fadeOutFrames = (std::max<int64_t>(0, musicFadeOutMs) * targetSr) / 1000LL;
+    const float safeVoiceVol = std::max(0.0f, std::min(3.0f, voiceVolume));
+    const float safeMusicVol = std::max(0.0f, std::min(3.0f, musicVolume));
+
+    // Smooth voice activity envelope follower for auto-ducking
+    const float envAttack = 1.0f - std::exp(-1.0f / (0.012f * static_cast<float>(targetSr)));
+    const float envRelease = 1.0f - std::exp(-1.0f / (0.280f * static_cast<float>(targetSr)));
+    const float duckAttack = 1.0f - std::exp(-1.0f / (0.030f * static_cast<float>(targetSr)));
+    const float duckRelease = 1.0f - std::exp(-1.0f / (0.350f * static_cast<float>(targetSr)));
+    float voiceEnv = 0.0f;
+    float currentDuckGain = 1.0f;
+
+    constexpr int kChunkFrames = 4096;
+    std::vector<float> voiceBuf(static_cast<size_t>(kChunkFrames) * static_cast<size_t>(targetCh));
+    std::vector<float> musicBuf(static_cast<size_t>(kChunkFrames) * static_cast<size_t>(targetCh));
+    std::vector<float> mixBuf(static_cast<size_t>(kChunkFrames) * static_cast<size_t>(targetCh));
+
+    int64_t globalFrame = 0;
+    bool voiceFinished = false;
+    bool musicFinished = false;
+
+    reportProgress(env, listener, 0.06f, "Mixing voice & background music (FFmpeg 6.1.0)...");
+
+    while (true) {
+        int voiceRead = 0;
+        std::fill(voiceBuf.begin(), voiceBuf.end(), 0.0f);
+
+        if (!voiceFinished) {
+            if (globalFrame + kChunkFrames <= voiceDelayFrames) {
+                voiceRead = kChunkFrames; // Pure delay silence before voice starts
+            } else if (globalFrame < voiceDelayFrames) {
+                int silenceLead = static_cast<int>(voiceDelayFrames - globalFrame);
+                int needVoice = kChunkFrames - silenceLead;
+                int actual = voiceReader.readFrames(
+                    voiceBuf.data() + static_cast<size_t>(silenceLead) * static_cast<size_t>(targetCh),
+                    needVoice,
+                    false
+                );
+                if (actual < 0) return actual;
+                voiceRead = silenceLead + actual;
+                if (actual < needVoice || voiceReader.isEofReached()) {
+                    voiceFinished = true;
+                }
+            } else {
+                int actual = voiceReader.readFrames(voiceBuf.data(), kChunkFrames, false);
+                if (actual < 0) return actual;
+                voiceRead = actual;
+                if (actual < kChunkFrames || voiceReader.isEofReached()) {
+                    voiceFinished = true;
+                }
+            }
+        }
+
+        int musicRead = 0;
+        std::fill(musicBuf.begin(), musicBuf.end(), 0.0f);
+        const bool canLoopMusicNow = loopMusic && !voiceFinished;
+        if (!musicFinished) {
+            int actual = musicReader.readFrames(musicBuf.data(), kChunkFrames, canLoopMusicNow);
+            if (actual < 0) return actual;
+            musicRead = actual;
+            if (!canLoopMusicNow && (actual < kChunkFrames || musicReader.isEofReached())) {
+                musicFinished = true;
+            }
+        }
+
+        int outFrames = 0;
+        if (matchVoiceDuration) {
+            outFrames = voiceRead;
+        } else {
+            outFrames = std::max(voiceRead, musicRead);
+        }
+
+        if (outFrames <= 0) break;
+
+        for (int f = 0; f < outFrames; ++f) {
+            int64_t gf = globalFrame + f;
+
+            float musicFade = 1.0f;
+            if (fadeInFrames > 0 && gf < fadeInFrames) {
+                musicFade *= static_cast<float>(gf) / static_cast<float>(fadeInFrames);
+            }
+            if (fadeOutFrames > 0 && estTotalFrames > fadeOutFrames && gf >= (estTotalFrames - fadeOutFrames)) {
+                int64_t rem = std::max<int64_t>(0, estTotalFrames - gf);
+                musicFade *= static_cast<float>(rem) / static_cast<float>(fadeOutFrames);
+            }
+
+            float duckFactor = 1.0f;
+            if (autoDuck) {
+                float framePeak = 0.0f;
+                for (int c = 0; c < targetCh; ++c) {
+                    float vs = std::fabs(voiceBuf[static_cast<size_t>(f) * static_cast<size_t>(targetCh) + static_cast<size_t>(c)]);
+                    if (vs > framePeak) framePeak = vs;
+                }
+                float coeff = (framePeak > voiceEnv) ? envAttack : envRelease;
+                voiceEnv += coeff * (framePeak - voiceEnv);
+                float targetDuck = (voiceEnv > 0.018f) ? 0.30f : 1.0f;
+                float dCoeff = (targetDuck < currentDuckGain) ? duckAttack : duckRelease;
+                currentDuckGain += dCoeff * (targetDuck - currentDuckGain);
+                duckFactor = currentDuckGain;
+            }
+
+            float effMusicGain = safeMusicVol * musicFade * duckFactor;
+            for (int c = 0; c < targetCh; ++c) {
+                size_t idx = static_cast<size_t>(f) * static_cast<size_t>(targetCh) + static_cast<size_t>(c);
+                float mixed = voiceBuf[idx] * safeVoiceVol + musicBuf[idx] * effMusicGain;
+                mixBuf[idx] = softLimitSample(mixed);
+            }
+        }
+
+        ret = encodeMixedChunk(mixBuf.data(), outFrames);
+        if (ret < 0) return ret;
+        globalFrame += outFrames;
+
+        if (estTotalFrames > 0) {
+            float prog = std::min(0.92f, static_cast<float>(globalFrame) / static_cast<float>(estTotalFrames) * 0.92f);
+            reportProgress(env, listener, 0.06f + prog, "Mixing & encoding (" + activeCodec + ")...");
+        }
+
+        if (matchVoiceDuration && voiceFinished) break;
+        if (!matchVoiceDuration && voiceFinished && musicFinished) break;
+    }
+
+    if (globalFrame == 0) {
+        setConvError("Mixed audio output is empty.");
+        return AVERROR_INVALIDDATA;
+    }
+
+    while (swr_get_delay(encSwr.ctx, targetSr) > 0) {
+        int prevSize = av_audio_fifo_size(encFifo.fifo);
+        int dstNb = static_cast<int>(swr_get_delay(encSwr.ctx, targetSr)) + 64;
+        av_frame_unref(resampFrame.frame);
+        resampFrame.frame->nb_samples = dstNb;
+        av_channel_layout_copy(&resampFrame.frame->ch_layout, &encGuard.ctx->ch_layout);
+        resampFrame.frame->format = encGuard.ctx->sample_fmt;
+        resampFrame.frame->sample_rate = targetSr;
+        if (av_frame_get_buffer(resampFrame.frame, 0) < 0) break;
+        int conv = swr_convert(encSwr.ctx, resampFrame.frame->data, dstNb, nullptr, 0);
+        if (conv <= 0) break;
+        if (av_audio_fifo_realloc(encFifo.fifo, av_audio_fifo_size(encFifo.fifo) + conv) < 0) break;
+        av_audio_fifo_write(encFifo.fifo, reinterpret_cast<void**>(resampFrame.frame->data), conv);
+        if (av_audio_fifo_size(encFifo.fifo) == prevSize) break;
+    }
+
+    ret = drainMixFifo(true);
+    if (ret < 0) return ret;
+
+    avcodec_send_frame(encGuard.ctx, nullptr);
+    while (true) {
+        int rRet = avcodec_receive_packet(encGuard.ctx, outPkt.pkt);
+        if (rRet == AVERROR(EAGAIN) || rRet == AVERROR_EOF) break;
+        if (rRet < 0) return rRet;
+        av_packet_rescale_ts(outPkt.pkt, encGuard.ctx->time_base, outStream->time_base);
+        outPkt.pkt->stream_index = 0;
+        av_interleaved_write_frame(outGuard.ctx, outPkt.pkt);
+        av_packet_unref(outPkt.pkt);
+    }
+
+    ret = av_write_trailer(outGuard.ctx);
+    if (ret < 0) {
+        setConvError("Failed to finalize mixed audio file: " + ffmpegErrStr(ret));
+        return ret;
+    }
+
+    reportProgress(env, listener, 1.0f, "Audio mix complete.");
+    return 0;
+}
+
 #endif // FFMPEG_CONVERTER_ENABLED
 
 } // namespace
@@ -1058,6 +1753,72 @@ Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeConvertToMp3(
     (void)vbrQuality;
     (void)sampleRateHz;
     (void)channels;
+    (void)listener;
+    setConvError("FFmpeg 6.1.0 headers not linked in this build.");
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_abdullah_mp3_cutter_audio_NativeAudioBridge_nativeMixAudio(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jVoicePath,
+    jstring jMusicPath,
+    jstring jOutputPath,
+    jstring jMuxerName,
+    jstring jCodecName,
+    jint bitrateKbps,
+    jint sampleRateHz,
+    jfloat voiceVolume,
+    jfloat musicVolume,
+    jlong voiceDelayMs,
+    jlong musicOffsetMs,
+    jboolean loopMusic,
+    jboolean matchVoiceDuration,
+    jboolean autoDuck,
+    jlong musicFadeInMs,
+    jlong musicFadeOutMs,
+    jobject listener
+) {
+#if FFMPEG_CONVERTER_ENABLED
+    return mixAudioInternal(
+        env,
+        jstringToStdString(env, jVoicePath),
+        jstringToStdString(env, jMusicPath),
+        jstringToStdString(env, jOutputPath),
+        jstringToStdString(env, jMuxerName),
+        jstringToStdString(env, jCodecName),
+        bitrateKbps,
+        sampleRateHz,
+        voiceVolume,
+        musicVolume,
+        voiceDelayMs,
+        musicOffsetMs,
+        loopMusic == JNI_TRUE,
+        matchVoiceDuration == JNI_TRUE,
+        autoDuck == JNI_TRUE,
+        musicFadeInMs,
+        musicFadeOutMs,
+        listener
+    );
+#else
+    (void)jVoicePath;
+    (void)jMusicPath;
+    (void)jOutputPath;
+    (void)jMuxerName;
+    (void)jCodecName;
+    (void)bitrateKbps;
+    (void)sampleRateHz;
+    (void)voiceVolume;
+    (void)musicVolume;
+    (void)voiceDelayMs;
+    (void)musicOffsetMs;
+    (void)loopMusic;
+    (void)matchVoiceDuration;
+    (void)autoDuck;
+    (void)musicFadeInMs;
+    (void)musicFadeOutMs;
     (void)listener;
     setConvError("FFmpeg 6.1.0 headers not linked in this build.");
     return -1;

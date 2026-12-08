@@ -488,7 +488,13 @@ enum class OperationType(val label: String) {
     CUT("Cut"),
     MERGE("Merged"),
     SPLIT("Split"),
-    CONVERT("Converted")
+    CONVERT("Converted"),
+    MIX("Mixed")
+}
+
+enum class MixerDurationMode(val label: String, val matchVoice: Boolean) {
+    MATCH_VOICE("Match Voice", true),
+    FULL_LONGEST("Longest Track", false)
 }
 
 enum class SplitMode {

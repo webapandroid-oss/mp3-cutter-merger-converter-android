@@ -9,11 +9,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.abdullah.mp3.cutter.audio.AudioCodecEngine
 import com.abdullah.mp3.cutter.audio.AudioPreviewPlayer
+import com.abdullah.mp3.cutter.audio.NativeAudioBridge
 import com.abdullah.mp3.cutter.audio.PlayerState
 import com.abdullah.mp3.cutter.data.ExportsRepository
 import com.abdullah.mp3.cutter.model.AudioTrackInfo
 import com.abdullah.mp3.cutter.model.BitrateOption
 import com.abdullah.mp3.cutter.model.ExportedAudio
+import com.abdullah.mp3.cutter.model.MixerDurationMode
 import com.abdullah.mp3.cutter.model.Mp3BitrateMode
 import com.abdullah.mp3.cutter.model.Mp3EncodingSpecs
 import com.abdullah.mp3.cutter.model.OutputFormat
@@ -100,6 +102,25 @@ data class ConverterUiState(
     val isLoadingTrack: Boolean = false
 )
 
+data class MixerUiState(
+    val voiceTrack: AudioTrackInfo? = null,
+    val musicTrack: AudioTrackInfo? = null,
+    val voiceVolume: Float = 1.0f,
+    val musicVolume: Float = 0.35f,
+    val voiceDelayMs: Long = 0L,
+    val musicOffsetMs: Long = 0L,
+    val loopMusic: Boolean = true,
+    val durationMode: MixerDurationMode = MixerDurationMode.MATCH_VOICE,
+    val autoDuck: Boolean = true,
+    val musicFadeInMs: Long = 1000L,
+    val musicFadeOutMs: Long = 2000L,
+    val outputFormat: OutputFormat = if (NativeAudioBridge.isConverterFfmpegReady) OutputFormat.MP3 else OutputFormat.M4A_AAC,
+    val bitrate: BitrateOption = BitrateOption.KBPS_192,
+    val outputName: String = "mixed_audio",
+    val isLoadingVoice: Boolean = false,
+    val isLoadingMusic: Boolean = false
+)
+
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext: Context = application.applicationContext
@@ -119,6 +140,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _converter = MutableStateFlow(ConverterUiState())
     val converter: StateFlow<ConverterUiState> = _converter.asStateFlow()
+
+    private val _mixer = MutableStateFlow(MixerUiState())
+    val mixer: StateFlow<MixerUiState> = _mixer.asStateFlow()
 
     private val _exports = MutableStateFlow<List<ExportedAudio>>(emptyList())
     val exports: StateFlow<List<ExportedAudio>> = _exports.asStateFlow()
@@ -1134,6 +1158,170 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }.onFailure { err ->
                 _processing.value = ProcessingState.Error(err.message ?: "Conversion failed.")
+            }
+        }
+    }
+
+    // --- Mixer Actions (FFmpeg 6.1.0 Audio Mixer) ---
+    fun loadMixerVoiceTrack(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _mixer.update { it.copy(isLoadingVoice = true) }
+            runCatching { AudioCodecEngine.inspectTrack(appContext, uri) }
+                .onSuccess { info ->
+                    val oldVoiceId = _mixer.value.voiceTrack?.id
+                    if (oldVoiceId != null && player.state.value.activeSourceId == oldVoiceId) {
+                        player.stop()
+                    }
+                    _mixer.update { cur ->
+                        val suggestedName = if (cur.outputName.isBlank() || cur.outputName == "mixed_audio") {
+                            info.displayName.substringBeforeLast('.') + "_mix"
+                        } else {
+                            cur.outputName
+                        }
+                        cur.copy(
+                            voiceTrack = info,
+                            outputName = suggestedName,
+                            isLoadingVoice = false
+                        )
+                    }
+                }.onFailure { err ->
+                    _mixer.update { it.copy(isLoadingVoice = false) }
+                    _processing.value = ProcessingState.Error(err.message ?: "Unable to read primary audio file.")
+                }
+        }
+    }
+
+    fun loadMixerMusicTrack(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _mixer.update { it.copy(isLoadingMusic = true) }
+            runCatching { AudioCodecEngine.inspectTrack(appContext, uri) }
+                .onSuccess { info ->
+                    val oldMusicId = _mixer.value.musicTrack?.id
+                    if (oldMusicId != null && player.state.value.activeSourceId == oldMusicId) {
+                        player.stop()
+                    }
+                    _mixer.update { cur ->
+                        cur.copy(
+                            musicTrack = info,
+                            isLoadingMusic = false
+                        )
+                    }
+                }.onFailure { err ->
+                    _mixer.update { it.copy(isLoadingMusic = false) }
+                    _processing.value = ProcessingState.Error(err.message ?: "Unable to read background music file.")
+                }
+        }
+    }
+
+    fun clearMixerVoiceTrack() {
+        val oldId = _mixer.value.voiceTrack?.id
+        if (oldId != null && player.state.value.activeSourceId == oldId) {
+            player.stop()
+        }
+        _mixer.update { it.copy(voiceTrack = null) }
+    }
+
+    fun clearMixerMusicTrack() {
+        val oldId = _mixer.value.musicTrack?.id
+        if (oldId != null && player.state.value.activeSourceId == oldId) {
+            player.stop()
+        }
+        _mixer.update { it.copy(musicTrack = null) }
+    }
+
+    fun swapMixerTracks() {
+        _mixer.update { cur ->
+            cur.copy(
+                voiceTrack = cur.musicTrack,
+                musicTrack = cur.voiceTrack
+            )
+        }
+    }
+
+    fun setMixerVoiceVolume(volume: Float) {
+        _mixer.update { it.copy(voiceVolume = volume.coerceIn(0f, 2.0f)) }
+    }
+
+    fun setMixerMusicVolume(volume: Float) {
+        _mixer.update { it.copy(musicVolume = volume.coerceIn(0f, 2.0f)) }
+    }
+
+    fun setMixerVoiceDelay(ms: Long) {
+        _mixer.update { it.copy(voiceDelayMs = ms.coerceAtLeast(0L)) }
+    }
+
+    fun setMixerMusicOffset(ms: Long) {
+        _mixer.update { it.copy(musicOffsetMs = ms.coerceAtLeast(0L)) }
+    }
+
+    fun setMixerLoopMusic(loop: Boolean) {
+        _mixer.update { it.copy(loopMusic = loop) }
+    }
+
+    fun setMixerDurationMode(mode: MixerDurationMode) {
+        _mixer.update { it.copy(durationMode = mode) }
+    }
+
+    fun setMixerAutoDuck(enabled: Boolean) {
+        _mixer.update { it.copy(autoDuck = enabled) }
+    }
+
+    fun setMixerMusicFadeIn(ms: Long) {
+        _mixer.update { it.copy(musicFadeInMs = ms.coerceAtLeast(0L)) }
+    }
+
+    fun setMixerMusicFadeOut(ms: Long) {
+        _mixer.update { it.copy(musicFadeOutMs = ms.coerceAtLeast(0L)) }
+    }
+
+    fun setMixerFormat(format: OutputFormat) {
+        _mixer.update { it.copy(outputFormat = format) }
+    }
+
+    fun setMixerBitrate(bitrate: BitrateOption) {
+        _mixer.update { it.copy(bitrate = bitrate) }
+    }
+
+    fun setMixerOutputName(name: String) {
+        _mixer.update { it.copy(outputName = name) }
+    }
+
+    fun exportMix() {
+        val state = _mixer.value
+        val voice = state.voiceTrack ?: return
+        val music = state.musicTrack ?: return
+        player.stop()
+        resetProgressThrottle()
+        viewModelScope.launch(Dispatchers.IO) {
+            emitProcessingProgress(0f, "Initializing FFmpeg 6.1.0 audio mixer...")
+            runCatching {
+                AudioCodecEngine.mixAudio(
+                    context = appContext,
+                    voiceTrack = voice,
+                    musicTrack = music,
+                    outputFormat = state.outputFormat,
+                    bitrateBps = state.bitrate.bps,
+                    voiceVolume = state.voiceVolume,
+                    musicVolume = state.musicVolume,
+                    voiceDelayMs = state.voiceDelayMs,
+                    musicOffsetMs = state.musicOffsetMs,
+                    loopMusic = state.loopMusic,
+                    matchVoiceDuration = state.durationMode.matchVoice,
+                    autoDuck = state.autoDuck,
+                    musicFadeInMs = state.musicFadeInMs,
+                    musicFadeOutMs = state.musicFadeOutMs,
+                    outputBaseName = state.outputName.ifBlank { "mixed_audio" }
+                ) { p, stage ->
+                    emitProcessingProgress(p, stage)
+                }
+            }.onSuccess { exported ->
+                _exports.value = repository.addExports(listOf(exported))
+                _processing.value = ProcessingState.Success(
+                    outputs = listOf(exported),
+                    summary = "Mixed voice & music into ${exported.fileName}"
+                )
+            }.onFailure { err ->
+                _processing.value = ProcessingState.Error(err.message ?: "Audio mixing failed.")
             }
         }
     }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.abdullah.mp3.cutter.R
@@ -67,6 +69,7 @@ fun HomeScreen(
     onNavigateToMerger: () -> Unit,
     onNavigateToSplitter: () -> Unit,
     onNavigateToConverter: () -> Unit,
+    onNavigateToMixer: () -> Unit,
     onNavigateToLibrary: () -> Unit,
     onPlayExport: (ExportedAudio) -> Unit,
     modifier: Modifier = Modifier
@@ -148,7 +151,7 @@ fun HomeScreen(
                             color = Color.White
                         )
                         Text(
-                            text = "Cut, merge, split & convert audio easily.",
+                            text = "Cut, merge, split, mix & convert audio easily.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.78f)
                         )
@@ -235,6 +238,16 @@ fun HomeScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    StudioToolCard(
+                        title = stringResource(R.string.studio_mix_audio),
+                        subtitle = "Blend voiceover or vocals with background music",
+                        badge = "MIXER",
+                        icon = Icons.Rounded.Tune,
+                        accent = MaterialTheme.colorScheme.secondary,
+                        testTag = "home_card_mixer",
+                        onClick = onNavigateToMixer,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 
@@ -284,7 +297,7 @@ fun HomeScreen(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Pick any tool above to cut, merge, split, or convert audio.",
+                                    text = "Pick any tool above to cut, merge, split, convert, or mix audio.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

@@ -5,7 +5,9 @@
     <string name="nav_merger">Merger</string>
     <string name="nav_splitter">Splitter</string>
     <string name="nav_converter">Convert</string>
+    <string name="nav_mixer">Mixer</string>
     <string name="nav_library">Exports</string>
+    <string name="studio_mix_audio">Mix Audio</string>
     <string name="action_pick_audio">Select Audio File</string>
     <string name="action_add_tracks">Add Audio Tracks</string>
     <string name="action_export">Export Audio</string>

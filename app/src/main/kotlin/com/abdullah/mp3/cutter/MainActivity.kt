@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -40,7 +41,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -58,6 +61,7 @@ import com.abdullah.mp3.cutter.ui.screens.CutterScreen
 import com.abdullah.mp3.cutter.ui.screens.HomeScreen
 import com.abdullah.mp3.cutter.ui.screens.LibraryScreen
 import com.abdullah.mp3.cutter.ui.screens.MergerScreen
+import com.abdullah.mp3.cutter.ui.screens.MixerScreen
 import com.abdullah.mp3.cutter.ui.screens.SplitterScreen
 import com.abdullah.mp3.cutter.ui.theme.Mp3CutterTheme
 
@@ -67,6 +71,7 @@ object StudioRoutes {
     const val MERGER = "merger"
     const val SPLITTER = "splitter"
     const val CONVERTER = "converter"
+    const val MIXER = "mixer"
     const val LIBRARY = "library"
 }
 
@@ -100,6 +105,7 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
     val mergerState by viewModel.merger.collectAsStateWithLifecycle()
     val splitterState by viewModel.splitter.collectAsStateWithLifecycle()
     val converterState by viewModel.converter.collectAsStateWithLifecycle()
+    val mixerState by viewModel.mixer.collectAsStateWithLifecycle()
     val exports by viewModel.exports.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val processingState by viewModel.processing.collectAsStateWithLifecycle()
@@ -127,6 +133,7 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
             NavItem(StudioRoutes.MERGER, R.string.nav_merger, Icons.AutoMirrored.Rounded.CallMerge, "nav_merger"),
             NavItem(StudioRoutes.SPLITTER, R.string.nav_splitter, Icons.AutoMirrored.Rounded.CallSplit, "nav_splitter"),
             NavItem(StudioRoutes.CONVERTER, R.string.nav_converter, Icons.Rounded.SwapHoriz, "nav_converter"),
+            NavItem(StudioRoutes.MIXER, R.string.nav_mixer, Icons.Rounded.Tune, "nav_mixer"),
             NavItem(StudioRoutes.LIBRARY, R.string.nav_library, Icons.Rounded.LibraryMusic, "nav_library")
         )
     }
@@ -163,7 +170,15 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
                                     selected = selected,
                                     onClick = { navigateTo(item.route) },
                                     icon = { Icon(item.icon, contentDescription = label) },
-                                    label = { Text(label, maxLines = 1) },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)
+                                        )
+                                    },
                                     modifier = Modifier.testTag(item.testTag)
                                 )
                             }
@@ -186,7 +201,14 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
                                 selected = selected,
                                 onClick = { navigateTo(item.route) },
                                 icon = { Icon(item.icon, contentDescription = label) },
-                                label = { Text(label, maxLines = 1) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 modifier = Modifier.testTag(item.testTag)
                             )
                         }
@@ -214,6 +236,7 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
                                     onNavigateToMerger = { navigateTo(StudioRoutes.MERGER) },
                                     onNavigateToSplitter = { navigateTo(StudioRoutes.SPLITTER) },
                                     onNavigateToConverter = { navigateTo(StudioRoutes.CONVERTER) },
+                                    onNavigateToMixer = { navigateTo(StudioRoutes.MIXER) },
                                     onNavigateToLibrary = { navigateTo(StudioRoutes.LIBRARY) },
                                     onPlayExport = viewModel::toggleExportPlayback
                                 )
@@ -242,6 +265,13 @@ fun AudioStudioApp(viewModel: StudioViewModel = viewModel()) {
                             composable(StudioRoutes.CONVERTER) {
                                 ConverterScreen(
                                     state = converterState,
+                                    playerState = playerState,
+                                    viewModel = viewModel
+                                )
+                            }
+                            composable(StudioRoutes.MIXER) {
+                                MixerScreen(
+                                    state = mixerState,
                                     playerState = playerState,
                                     viewModel = viewModel
                                 )

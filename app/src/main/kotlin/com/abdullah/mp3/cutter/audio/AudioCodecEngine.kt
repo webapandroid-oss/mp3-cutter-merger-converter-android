@@ -1201,6 +1201,264 @@ object AudioCodecEngine {
         }
     }
 
+    suspend fun mixAudio(
+        context: Context,
+        voiceTrack: AudioTrackInfo,
+        musicTrack: AudioTrackInfo,
+        outputFormat: OutputFormat,
+        bitrateBps: Int,
+        voiceVolume: Float,
+        musicVolume: Float,
+        voiceDelayMs: Long,
+        musicOffsetMs: Long,
+        loopMusic: Boolean,
+        matchVoiceDuration: Boolean,
+        autoDuck: Boolean,
+        musicFadeInMs: Long,
+        musicFadeOutMs: Long,
+        outputBaseName: String,
+        onProgress: (Float, String) -> Unit
+    ): ExportedAudio = withBackgroundAudio {
+        val throttledProgress = ProgressThrottler(onProgress)::report
+        val cleanBase = sanitizeFileName(outputBaseName)
+
+        if (NativeAudioBridge.isConverterFfmpegReady) {
+            val voiceExt = voiceTrack.extension.ifBlank { "bin" }
+            val musicExt = musicTrack.extension.ifBlank { "bin" }
+            val tempVoice = copyUriToTempFile(context, voiceTrack.uri, "mix_voice_${System.currentTimeMillis()}.$voiceExt")
+            val tempMusic = copyUriToTempFile(context, musicTrack.uri, "mix_music_${System.currentTimeMillis()}.$musicExt")
+            val tempOut = File(context.cacheDir, "mix_out_${System.currentTimeMillis()}.${outputFormat.extension}")
+            try {
+                val targetKbps = (bitrateBps / 1000).coerceIn(outputFormat.bitrateRangeKbps)
+                throttledProgress(0.04f, "Mixing audio via FFmpeg 6.1.0 (libabrconverter.so)...")
+                val rc = NativeAudioBridge.nativeMixAudio(
+                    voicePath = tempVoice.absolutePath,
+                    musicPath = tempMusic.absolutePath,
+                    outputPath = tempOut.absolutePath,
+                    muxerName = outputFormat.ffmpegMuxerName,
+                    codecName = outputFormat.ffmpegCodecName,
+                    bitrateKbps = targetKbps,
+                    sampleRateHz = 0,
+                    voiceVolume = voiceVolume,
+                    musicVolume = musicVolume,
+                    voiceDelayMs = voiceDelayMs.coerceAtLeast(0L),
+                    musicOffsetMs = musicOffsetMs.coerceAtLeast(0L),
+                    loopMusic = loopMusic,
+                    matchVoiceDuration = matchVoiceDuration,
+                    autoDuck = autoDuck,
+                    musicFadeInMs = musicFadeInMs.coerceAtLeast(0L),
+                    musicFadeOutMs = musicFadeOutMs.coerceAtLeast(0L),
+                    listener = NativeProgressListener { p, stage ->
+                        throttledProgress(0.04f + p * 0.91f, stage.ifBlank { "Mixing audio tracks..." })
+                    }
+                )
+                if (rc != 0) {
+                    val errMsg = NativeAudioBridge.nativeGetConverterLastError().ifBlank { "FFmpeg mixer error $rc" }
+                    throw IllegalStateException(errMsg)
+                }
+
+                val probedDur = NativeAudioBridge.nativeProbeAudioInfo(tempOut.absolutePath)
+                    ?.firstOrNull()?.takeIf { it > 0L }
+                val fallbackDur = if (matchVoiceDuration) {
+                    voiceDelayMs + voiceTrack.durationMs
+                } else {
+                    max(voiceDelayMs + voiceTrack.durationMs, (musicTrack.durationMs - musicOffsetMs).coerceAtLeast(0L))
+                }
+                val finalDur = probedDur ?: fallbackDur
+                val formatLabel = if (outputFormat.supportsBitrate) {
+                    "${outputFormat.displayName} ${targetKbps}k"
+                } else {
+                    outputFormat.displayName
+                }
+
+                throttledProgress(0.97f, "Saving mixed audio...")
+                return@withBackgroundAudio saveExportedFile(
+                    context = context,
+                    sourceFile = tempOut,
+                    fileName = "$cleanBase.${outputFormat.extension}",
+                    mimeType = outputFormat.mimeType,
+                    formatLabel = formatLabel,
+                    durationMs = finalDur,
+                    operationType = OperationType.MIX
+                )
+            } finally {
+                tempVoice.delete()
+                tempMusic.delete()
+                tempOut.delete()
+            }
+        }
+
+        // PCM Fallback when native libabrconverter.so is not present in debug environment
+        val targetFormat = if (outputFormat == OutputFormat.MP3) OutputFormat.M4A_AAC else outputFormat
+        val targetSr = max(voiceTrack.sampleRate, musicTrack.sampleRate).coerceIn(22050, 48000)
+        val targetCh = max(voiceTrack.channelCount, musicTrack.channelCount).coerceIn(1, 2)
+        val voicePcm = File(context.cacheDir, "mix_v_pcm_${System.currentTimeMillis()}.raw")
+        val musicPcm = File(context.cacheDir, "mix_m_pcm_${System.currentTimeMillis()}.raw")
+        val mixedPcm = File(context.cacheDir, "mix_out_pcm_${System.currentTimeMillis()}.raw")
+        val tempOut = File(context.cacheDir, "mix_out_${System.currentTimeMillis()}.${targetFormat.extension}")
+
+        try {
+            throttledProgress(0.05f, "Decoding primary track...")
+            val vInfo = decodeUriToPcmFile(
+                context = context,
+                uri = voiceTrack.uri,
+                startMs = 0L,
+                endMs = Long.MAX_VALUE,
+                targetSampleRate = targetSr,
+                targetChannels = targetCh,
+                outPcmFile = voicePcm
+            ) { p -> throttledProgress(0.05f + p * 0.25f, "Decoding primary track...") }
+
+            throttledProgress(0.32f, "Decoding background music...")
+            val mInfo = decodeUriToPcmFile(
+                context = context,
+                uri = musicTrack.uri,
+                startMs = musicOffsetMs.coerceAtLeast(0L),
+                endMs = Long.MAX_VALUE,
+                targetSampleRate = targetSr,
+                targetChannels = targetCh,
+                outPcmFile = musicPcm
+            ) { p -> throttledProgress(0.32f + p * 0.25f, "Decoding background music...") }
+
+            throttledProgress(0.58f, "Mixing audio levels...")
+            val delayFrames = (voiceDelayMs.coerceAtLeast(0L) * targetSr) / 1000L
+            val voiceTotalFrames = vInfo.totalFrames
+            val musicTotalFrames = mInfo.totalFrames
+            val totalOutFrames = if (matchVoiceDuration) {
+                delayFrames + voiceTotalFrames
+            } else {
+                max(delayFrames + voiceTotalFrames, musicTotalFrames)
+            }.coerceAtLeast(1L)
+
+            val fadeInFrames = (musicFadeInMs.coerceAtLeast(0L) * targetSr) / 1000L
+            val fadeOutFrames = (musicFadeOutMs.coerceAtLeast(0L) * targetSr) / 1000L
+            val bytesPerFrame = 2 * targetCh
+            val chunkFrames = 4096
+            val vBytes = ByteArray(chunkFrames * bytesPerFrame)
+            val mBytes = ByteArray(chunkFrames * bytesPerFrame)
+            val outBytes = ByteArray(chunkFrames * bytesPerFrame)
+
+            RandomAccessFile(voicePcm, "r").use { vRaf ->
+                RandomAccessFile(musicPcm, "r").use { mRaf ->
+                    BufferedOutputStream(FileOutputStream(mixedPcm), IO_BUFFER_SIZE).use { outBos ->
+                        var gf = 0L
+                        var voiceEnv = 0f
+                        var duckGain = 1f
+                        var musicDone = false
+
+                        while (gf < totalOutFrames) {
+                            val framesThisIter = min(chunkFrames.toLong(), totalOutFrames - gf).toInt()
+                            java.util.Arrays.fill(vBytes, 0.toByte())
+                            java.util.Arrays.fill(mBytes, 0.toByte())
+
+                            if (gf + framesThisIter > delayFrames) {
+                                val leadSilence = max(0L, delayFrames - gf).toInt()
+                                val needV = framesThisIter - leadSilence
+                                val vRead = vRaf.read(vBytes, leadSilence * bytesPerFrame, needV * bytesPerFrame)
+                                if (vRead < 0) {
+                                    // EOF
+                                }
+                            }
+
+                            if (!musicDone && musicTotalFrames > 0L) {
+                                var mFilled = 0
+                                val canLoop = loopMusic && (gf < delayFrames + voiceTotalFrames)
+                                while (mFilled < framesThisIter) {
+                                    val wantBytes = (framesThisIter - mFilled) * bytesPerFrame
+                                    val got = mRaf.read(mBytes, mFilled * bytesPerFrame, wantBytes)
+                                    if (got > 0) {
+                                        mFilled += got / bytesPerFrame
+                                    } else if (canLoop) {
+                                        mRaf.seek(0L)
+                                    } else {
+                                        musicDone = true
+                                        break
+                                    }
+                                }
+                            }
+
+                            for (f in 0 until framesThisIter) {
+                                val curFrame = gf + f
+                                var mFade = 1f
+                                if (fadeInFrames > 0L && curFrame < fadeInFrames) {
+                                    mFade *= (curFrame.toFloat() / fadeInFrames.toFloat()).coerceIn(0f, 1f)
+                                }
+                                if (fadeOutFrames > 0L && totalOutFrames > fadeOutFrames && curFrame >= totalOutFrames - fadeOutFrames) {
+                                    val rem = (totalOutFrames - curFrame).coerceAtLeast(0L)
+                                    mFade *= (rem.toFloat() / fadeOutFrames.toFloat()).coerceIn(0f, 1f)
+                                }
+
+                                if (autoDuck) {
+                                    var peak = 0f
+                                    for (c in 0 until targetCh) {
+                                        val bIdx = (f * targetCh + c) * 2
+                                        val vs = (((vBytes[bIdx + 1].toInt()) shl 8) or (vBytes[bIdx].toInt() and 0xFF)).toShort() / 32768f
+                                        peak = max(peak, abs(vs))
+                                    }
+                                    val eCoeff = if (peak > voiceEnv) 0.002f else 0.0001f
+                                    voiceEnv += eCoeff * (peak - voiceEnv)
+                                    val targetDuck = if (voiceEnv > 0.018f) 0.30f else 1.0f
+                                    val dCoeff = if (targetDuck < duckGain) 0.001f else 0.0001f
+                                    duckGain += dCoeff * (targetDuck - duckGain)
+                                } else {
+                                    duckGain = 1f
+                                }
+
+                                val effMusic = musicVolume * mFade * duckGain
+                                for (c in 0 until targetCh) {
+                                    val bIdx = (f * targetCh + c) * 2
+                                    val vs = (((vBytes[bIdx + 1].toInt()) shl 8) or (vBytes[bIdx].toInt() and 0xFF)).toShort() / 32768f
+                                    val ms = (((mBytes[bIdx + 1].toInt()) shl 8) or (mBytes[bIdx].toInt() and 0xFF)).toShort() / 32768f
+                                    var mixed = vs * voiceVolume + ms * effMusic
+                                    val ax = abs(mixed)
+                                    if (ax > 0.85f) {
+                                        val lim = 0.85f + 0.15f * kotlin.math.tanh(((ax - 0.85f) / 0.15f).toDouble()).toFloat()
+                                        mixed = if (mixed >= 0f) lim else -lim
+                                    }
+                                    val sInt = (mixed * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                    outBytes[bIdx] = (sInt and 0xFF).toByte()
+                                    outBytes[bIdx + 1] = ((sInt ushr 8) and 0xFF).toByte()
+                                }
+                            }
+                            outBos.write(outBytes, 0, framesThisIter * bytesPerFrame)
+                            gf += framesThisIter
+                            throttledProgress(0.58f + (gf.toFloat() / totalOutFrames) * 0.14f, "Mixing audio levels...")
+                        }
+                    }
+                }
+            }
+
+            throttledProgress(0.74f, "Encoding mixed audio (${targetFormat.displayName})...")
+            encodePcmFile(
+                pcmFile = mixedPcm,
+                outFile = tempOut,
+                sampleRate = targetSr,
+                channels = targetCh,
+                bitrateBps = bitrateBps,
+                format = targetFormat
+            ) { p ->
+                throttledProgress(0.74f + p * 0.22f, "Encoding ${targetFormat.displayName}...")
+            }
+
+            val exportedDurMs = (totalOutFrames * 1000L) / targetSr
+            throttledProgress(0.97f, "Saving mixed audio...")
+            saveExportedFile(
+                context = context,
+                sourceFile = tempOut,
+                fileName = "$cleanBase.${targetFormat.extension}",
+                mimeType = targetFormat.mimeType,
+                formatLabel = targetFormat.displayName,
+                durationMs = exportedDurMs,
+                operationType = OperationType.MIX
+            )
+        } finally {
+            voicePcm.delete()
+            musicPcm.delete()
+            mixedPcm.delete()
+            tempOut.delete()
+        }
+    }
+
     private fun snapAmrBitrateBps(bitrateBps: Int, isWideband: Boolean): Int {
         val valid = if (isWideband) {
             intArrayOf(6600, 8850, 12650, 14250, 15850, 18250, 19850, 23050, 23850)

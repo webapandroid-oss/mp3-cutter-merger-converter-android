@@ -112,4 +112,24 @@ object NativeAudioBridge {
         channels: Int,
         listener: NativeProgressListener?
     ): Int
+
+    external fun nativeMixAudio(
+        voicePath: String,
+        musicPath: String,
+        outputPath: String,
+        muxerName: String,
+        codecName: String,
+        bitrateKbps: Int,
+        sampleRateHz: Int,
+        voiceVolume: Float,
+        musicVolume: Float,
+        voiceDelayMs: Long,
+        musicOffsetMs: Long,
+        loopMusic: Boolean,
+        matchVoiceDuration: Boolean,
+        autoDuck: Boolean,
+        musicFadeInMs: Long,
+        musicFadeOutMs: Long,
+        listener: NativeProgressListener?
+    ): Int
 }
