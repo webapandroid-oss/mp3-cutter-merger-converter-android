@@ -1335,7 +1335,8 @@ int mixAudioInternal(
 
         if (estTotalFrames > 0) {
             float prog = std::min(0.92f, static_cast<float>(globalFrame) / static_cast<float>(estTotalFrames) * 0.92f);
-            reportProgress(env, listener, 0.06f + prog, "Mixing & encoding (" + activeCodec + ")...");
+            std::string mixMsg = "Mixing & encoding (" + activeCodec + ")...";
+            reportProgress(env, listener, 0.06f + prog, mixMsg.c_str());
         }
 
         if (matchVoiceDuration && voiceFinished) break;
